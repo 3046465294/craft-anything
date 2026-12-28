@@ -1820,7 +1820,7 @@ impl FailureContext {
         let name = display_for(agent);
         let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&self.command));
         let excerpt = craft_anything_platform::process::output_excerpt(&out.end_text());
-        let (message, mut remediation) = match self.ssh_failure(out) {
+        let (message, remediation) = match self.ssh_failure(out) {
             Some(f) => {
                 let host = self.host.as_deref().unwrap_or_default();
                 let said = if excerpt.is_empty() { String::new() } else { format!("\n\nssh printed:\n{excerpt}") };
@@ -1828,6 +1828,10 @@ impl FailureContext {
             }
             None => (plain.message, plain.remediation.unwrap_or_default()),
         };
+        // The agent's stderr, and the command shown, can carry the credential: hide it before the
+        // event is built, since the event sink doesn't scrub.
+        let message = self.scrubbed(&message);
+        let mut remediation = self.scrubbed(&remediation);
         let (log, unsaved) = self.save(agent, Some(out), Some(&message));
         if let Some(u) = unsaved {
             remediation.push_str(&format!("\n\n{u}"));
@@ -1841,12 +1845,18 @@ impl FailureContext {
             Some(d) => format!("{}\n{d}", e.message),
             None => e.message.clone(),
         };
+        let message = self.scrubbed(&e.message);
         let (log, unsaved) = self.save_with(agent, None, None, Some(&text));
-        let remediation = match (e.remediation, unsaved) {
+        let remediation = match (e.remediation.map(|r| self.scrubbed(&r)), unsaved) {
             (Some(r), Some(u)) => Some(format!("{r}\n\n{u}")),
             (r, u) => r.or(u),
         };
-        AgentEvent::Error { message: e.message, remediation, log }
+        AgentEvent::Error { message, remediation, log }
+    }
+
+    /// `text` with the run's credential hidden, for anything that goes into an error event.
+    fn scrubbed(&self, text: &str) -> String {
+        crate::failure_log::scrubbed(text, &self.known_secrets)
     }
 }
 
@@ -3223,6 +3233,38 @@ mod tests {
         assert!(message.contains("exit code 3: real reason"), "{message}");
         assert!(help.contains("first\nreal reason") && help.contains("claude -p '[your message, 24 characters]' --verbose"), "{help}");
         assert!(log.is_some());
+    }
+
+    /// What the agent printed can carry the credential it was given. The message and the fix shown
+    /// must not, and the rest of what it said must survive.
+    #[test]
+    fn an_exit_event_hides_the_credential_the_agent_printed() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        c.command = format!("claude -p {SECRET} --verbose");
+        let ev = c.exit_event("claude-code", &failed(3, &format!("first\nreal reason {SECRET} here\n")));
+        let AgentEvent::Error { message, remediation, .. } = ev else { panic!("not an error") };
+        let help = remediation.unwrap();
+        assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
+        assert!(message.contains("exit code 3") && message.contains("real reason"), "{message}");
+        assert!(help.contains("first") && help.contains("here"), "{help}");
+    }
+
+    /// An error from a tool can name the credential too; the message and fix shown are scrubbed,
+    /// and ordinary text in them is kept.
+    #[test]
+    fn an_error_event_hides_the_credential_it_names() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        let mut e = ToolError::invalid(format!("The provider rejected {SECRET} as expired"));
+        e.remediation = Some(format!("Check {SECRET} in settings, then try again"));
+        let AgentEvent::Error { message, remediation, .. } = c.error_event("claude-code", e) else { panic!("not an error") };
+        let help = remediation.unwrap();
+        assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
+        assert!(message.contains("as expired"), "{message}");
+        assert!(help.contains("in settings, then try again"), "{help}");
     }
 
     #[test]
