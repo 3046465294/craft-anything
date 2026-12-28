@@ -929,6 +929,12 @@ impl AiHub {
         // completed even if the job is cancelled meanwhile: a key and its configuration go
         // together, never one without the other.
         cancel.check()?;
+        // Held from the read of the config and the earlier key through the save and any rollback, so
+        // a concurrent key change (set_backend_key, remove_backend) can't land in between and be
+        // overwritten by the rollback. The SSH check above runs before this, so a slow host never
+        // holds up key edits. Nothing called below takes this lock again.
+        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        edit.label("Adding a backend");
         let mut cfg = self.config_to_change()?;
         cancel.check()?;
         // The key is saved for this backend's destination, and what it replaces is kept so a failed

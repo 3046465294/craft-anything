@@ -14,8 +14,6 @@ use std::time::Duration;
 const KEEP: usize = 50;
 /// The most of each output stream kept in a log.
 const MAX_STREAM_BYTES: usize = 256 * 1024;
-/// Known credential values shorter than this aren't searched for: a short one would hide ordinary text.
-const MIN_KNOWN_SECRET: usize = 6;
 const HIDDEN: &str = "[hidden]";
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -52,7 +50,11 @@ pub struct Report {
 /// Line breaks and spacing stay as they were. Use it for any agent output, error or command text
 /// that is written to a log or shown to the person.
 pub fn scrubbed(text: &str, known_secrets: &[String]) -> String {
-    let mut known: Vec<&str> = known_secrets.iter().map(|k| k.trim()).filter(|k| k.len() >= MIN_KNOWN_SECRET).collect();
+    // Every nonempty value we were given is hidden, whatever its length: we were told it is a
+    // credential, and that outranks the chance of hiding ordinary text. A very short one (a single
+    // character) can therefore mangle a log; that is the price of never leaking a short key. Empty
+    // values are dropped, since an empty pattern would match between every character.
+    let mut known: Vec<&str> = known_secrets.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).collect();
     // The longest first, so a secret that contains a shorter one is hidden whole.
     known.sort_by_key(|k| Reverse(k.len()));
     let mut out = text.to_string();
@@ -194,11 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn known_values_are_hidden_longest_first_and_short_ones_are_not_searched() {
+    fn known_values_are_hidden_longest_first_whatever_their_length() {
         let known = vec!["abc".to_string(), "SYNTH-LONG-KEY-12".to_string(), "SYNTH-LONG".to_string()];
         let out = scrubbed("a SYNTH-LONG-KEY-12 b abc c", &known);
-        assert_eq!(out, "a [hidden] b abc c", "the short value is left; the long one is hidden whole");
+        assert_eq!(out, "a [hidden] b [hidden] c", "the long value is hidden whole, and so is the short one");
         assert_eq!(scrubbed("a\n  b", &[]), "a\n  b", "line breaks and spacing are kept");
+        let empty = vec![String::new(), "  ".to_string()];
+        assert_eq!(scrubbed("a b", &empty), "a b", "an empty value is not a pattern that matches everywhere");
     }
 
     #[test]

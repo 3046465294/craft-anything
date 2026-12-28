@@ -79,6 +79,11 @@ impl SpendWatch {
     /// `gate`, that is held in the ledger for the turn ([`super::ledger::SpendGate::hold_rest`]); a
     /// cap held before and never used by a turn is let go first.
     pub(super) fn set_cap(&mut self, root: &Path, gate: Option<&Arc<super::ledger::SpendGate>>) {
+        // Allowed to go on without the limit: the agent gets no cap. Its turns are still counted
+        // (`mod.rs` records them whether or not a cap was given).
+        if self.unenforced_allowed {
+            return self.lift_cap();
+        }
         let Some(cell) = self.cap.clone() else { return };
         self.release_cap();
         let usd = match gate {
@@ -120,7 +125,8 @@ impl SpendWatch {
     /// `root`, to ask about or stop at; `None` when there is room, no limit, or it isn't such an
     /// agent. A project that can't be read is left to the check before the turn.
     pub(super) fn used_up(&self, root: &Path) -> Option<Spend> {
-        if !self.agent_on_key {
+        // A build allowed to go on without the limit isn't stopped by it, whatever is left.
+        if !self.agent_on_key || self.unenforced_allowed {
             return None;
         }
         let limit = craft_anything_engine::workspace::Workspace::open(root).ok()?.manifest.build_budget()?;
@@ -707,6 +713,28 @@ mod tests {
             assert!(spend.stopped(&ws.root).message.contains("less than a cent"));
         }
         assert!(SpendWatch { unsaved_billed_usd: 9.0, ..SpendWatch::default() }.used_up(&ws.root).is_none(), "only an agent on a key");
+    }
+
+    /// A zero limit stops a coding agent on a key, unless the person has allowed the build to go on
+    /// without the limit: then the agent is given no cap and isn't stopped by what is left.
+    #[test]
+    fn an_approved_build_goes_on_past_a_zero_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws =
+            craft_anything_engine::workspace::Workspace::create(dir.path(), "Zero", "Build", craft_anything_engine::workspace::TargetRef::None).unwrap();
+        ws.set_person(|m| m.build_budget_usd = Some(0.0)).unwrap();
+        let mut agent = SpendWatch { agent_on_key: true, cap: Some(Arc::new(AtomicU64::new(NO_SPENDING_CAP))), ..SpendWatch::default() };
+        let gate = super::super::ledger::SpendGate::new(&ws.root);
+        agent.set_cap(&ws.root, Some(&gate));
+        assert!(agent.used_up(&ws.root).is_some(), "a zero limit, nothing allowed: stopped");
+        agent.unenforced_allowed = true;
+        agent.set_cap(&ws.root, Some(&gate));
+        assert!(agent.used_up(&ws.root).is_none(), "allowed to go on without the limit: not stopped");
+        assert_eq!(agent.cap_usd(), None, "and given no cap");
+        // Without a cap-taking agent, the approval alone is what lets it go on.
+        let uncapped = SpendWatch { agent_on_key: true, unenforced_allowed: true, ..SpendWatch::default() };
+        assert!(uncapped.used_up(&ws.root).is_none());
+        assert!(SpendWatch { agent_on_key: true, ..SpendWatch::default() }.used_up(&ws.root).is_some(), "the same without the approval");
     }
 
     /// A held request's card and stop tell a request whose worst case passes the limit from one the
