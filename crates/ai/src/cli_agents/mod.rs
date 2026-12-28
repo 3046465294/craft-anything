@@ -1730,14 +1730,6 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     }
 }
 
-/// What was kept of an output stream for the log: its start and, when it was longer than its cap,
-/// its end, where a program says why it stopped. Once the end is full, what came between them is
-/// gone; until then it goes on where the start stops, which may be in the middle of a line.
-fn kept_output(start: &[u8], end: &[u8]) -> Vec<u8> {
-    let gap: &[u8] = if end.len() < craft_anything_platform::process::TAIL_KEEP { b"" } else { b"\n[... output left out here ...]\n" };
-    [start, gap, end].concat()
-}
-
 /// What's needed to explain a failed CLI run: the command with the person's message left out, and
 /// where to write the log.
 struct FailureContext {
@@ -1808,8 +1800,8 @@ impl FailureContext {
             cwd: self.cwd.clone(),
             exit_code: out.and_then(|o| o.code),
             duration: out.map(|o| o.duration),
-            stdout: out.map(|o| kept_output(&o.stdout, &o.stdout_tail)).unwrap_or_default(),
-            stderr: out.map(|o| kept_output(&o.stderr, &o.stderr_tail)).unwrap_or_default(),
+            stdout: out.map(|o| crate::failure_log::kept_output(&o.stdout, &o.stdout_tail, &self.known_secrets)).unwrap_or_default(),
+            stderr: out.map(|o| crate::failure_log::kept_output(&o.stderr, &o.stderr_tail, &self.known_secrets)).unwrap_or_default(),
             known_secrets: self.known_secrets.clone(),
         };
         match crate::failure_log::write(dir, &report) {

@@ -2714,3 +2714,21 @@ fn a_bound_that_overflows_the_context_is_dropped_for_that_request_only() {
     assert_eq!(sent_bound(&seen[1].body), None);
     assert_eq!(sent_bound(&seen[2].body), Some(20_000), "the affordable cap is sent");
 }
+
+/// A change that failed and whose earlier key couldn't be put back says so in its error: the
+/// put-back's message and what to do are added, and an error from a put-back that worked is left as it was.
+#[test]
+fn a_failed_put_back_is_named_in_the_error() {
+    let change = || ToolError::invalid("The change failed.").with_remediation("Try again.");
+    let kept = with_put_back(change(), Ok(()));
+    assert_eq!(kept.message, "The change failed.");
+    let put_back = ToolError::invalid("The earlier key couldn't be read.").with_remediation("Unlock the keychain.");
+    let both = with_put_back(change(), Err(put_back));
+    assert!(
+        both.message.starts_with("The change failed.") && both.message.contains("Putting the earlier key back failed too: The earlier key couldn't be read."),
+        "{}",
+        both.message
+    );
+    let fix = both.remediation.unwrap_or_default();
+    assert!(fix.contains("Try again.") && fix.contains("Unlock the keychain."), "both fixes are given: {fix}");
+}

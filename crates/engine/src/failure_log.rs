@@ -5,6 +5,7 @@
 
 use crate::journal::scrubbed_line;
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::process::TAIL_KEEP;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,8 @@ const KEEP: usize = 50;
 /// The most of each output stream kept in a log.
 const MAX_STREAM_BYTES: usize = 256 * 1024;
 const HIDDEN: &str = "[hidden]";
+/// Marks where a run's output was cut in a log.
+const CUT_NOTE: &str = "\n[... output left out here ...]\n";
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -134,6 +137,45 @@ fn push_masked(out: &mut String, word: &str, mask: &[bool]) {
             out.push(c);
             in_run = false;
         }
+    }
+}
+
+/// The bytes a run keeps for its log: its head (`start`) and, once the output passed the capture's
+/// cap, its last bytes (`end`). What lay between them was dropped before anything could hide it. A
+/// known value that straddled that cut is therefore hidden at both ends of what is kept: the part
+/// that ends the head, and the part that starts the tail, since neither can be matched whole now.
+pub fn kept_output(start: &[u8], end: &[u8], known_secrets: &[String]) -> Vec<u8> {
+    if end.len() < TAIL_KEEP {
+        // Nothing was dropped, so the two are one stream, which `scrubbed` hides whole.
+        return [start, end].concat();
+    }
+    let start = hide_cut_start(start, known_secrets);
+    let end = hide_cut_end(end, known_secrets);
+    [start.as_slice(), CUT_NOTE.as_bytes(), end.as_slice()].concat()
+}
+
+/// The known values as `scrubbed` matches them: trimmed, and without empty ones.
+fn known_values(known: &[String]) -> impl Iterator<Item = &[u8]> {
+    known.iter().map(|k| k.trim().as_bytes()).filter(|k| !k.is_empty())
+}
+
+/// `start` with the bytes from the first known value that runs on into the cut hidden. The value's
+/// first part is at the end of the head, so only a prefix of it can match there.
+fn hide_cut_start(start: &[u8], known: &[String]) -> Vec<u8> {
+    let from = known_values(known).flat_map(|k| (1..=k.len()).filter(move |&n| start.ends_with(&k[..n])).map(move |n| start.len() - n)).min();
+    match from {
+        Some(at) => [&start[..at], HIDDEN.as_bytes()].concat(),
+        None => start.to_vec(),
+    }
+}
+
+/// `end` with the bytes of the longest known value that began in the cut hidden. Its last part is
+/// at the start of the tail, so only a suffix of the value can match there.
+fn hide_cut_end(end: &[u8], known: &[String]) -> Vec<u8> {
+    let longest = known_values(known).flat_map(|k| (1..=k.len()).filter(move |&n| end.starts_with(&k[k.len() - n..]))).max();
+    match longest {
+        Some(n) => [HIDDEN.as_bytes(), &end[n..]].concat(),
+        None => end.to_vec(),
     }
 }
 
@@ -307,6 +349,26 @@ mod tests {
         let out = scrubbed("aaa b", &["aa".to_string()]);
         assert!(!out.contains('a'), "an overlapping part was shown: {out}");
         assert!(out.ends_with(" b"), "the other word was lost: {out}");
+    }
+
+    /// A long run's output is kept as its head and its last bytes, and what lay between them is cut
+    /// before the log is written. A known value that the cut splits must not survive as either part,
+    /// and the ordinary output on both sides of it stays. The value is synthetic.
+    #[test]
+    fn a_known_value_split_by_the_output_cut_is_absent_from_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "SYNTH-SPLIT-KEY-7".to_string();
+        // The head ends with the key's first bytes, the cut drops its middle, and the tail starts with its last.
+        let start = b"diagnostic one\nSYNTH-SPLIT-";
+        let end = format!("KEY-7 and then diagnostic two\n{}", "x".repeat(TAIL_KEEP));
+        let report =
+            Report { what: "X".into(), stdout: kept_output(start, end.as_bytes(), std::slice::from_ref(&key)), known_secrets: vec![key], ..Default::default() };
+        let path = write(&dir.path().join("logs"), &report).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for part in ["SYNTH-SPLIT", "KEY-7"] {
+            assert!(!text.contains(part), "{part} reached the log: {text}");
+        }
+        assert!(text.contains("diagnostic one") && text.contains("and then diagnostic two"), "ordinary output was lost: {text}");
     }
 
     #[test]

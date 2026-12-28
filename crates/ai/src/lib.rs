@@ -237,6 +237,18 @@ pub struct BackendConfig {
     pub enabled: bool,
 }
 
+/// `err` for a change that failed, with what happened when the earlier key was put back too: when
+/// that failed as well, its message and what to do about it are added, so the person knows which key
+/// is in use and what to fix.
+fn with_put_back(mut err: ToolError, put_back: Result<(), ToolError>) -> ToolError {
+    if let Err(restore) = put_back {
+        err.message = format!("{} Putting the earlier key back failed too: {}", err.message, restore.message);
+        let remediation: Vec<String> = [err.remediation.take(), restore.remediation].into_iter().flatten().collect();
+        err.remediation = (!remediation.is_empty()).then(|| remediation.join(" "));
+    }
+    err
+}
+
 fn yes() -> bool {
     true
 }
@@ -967,13 +979,15 @@ impl AiHub {
         cfg.upsert(entry);
         give_session_id(&mut cfg);
         if let Err(e) = self.save_config(&cfg) {
-            if let Some(previous) = replaced
-                && let Err(restore) = self.keys.restore(&name, previous)
-            {
-                // The new key stays bound to its destination, which the config doesn't name: nothing is sent with it.
+            // The new key stays bound to its destination, which the config doesn't name: nothing is sent with it.
+            let put_back = match replaced {
+                Some(previous) => self.keys.restore(&name, previous),
+                None => Ok(()),
+            };
+            if let Err(restore) = &put_back {
                 log::warn!("couldn't put back the earlier key for {name}: {}", restore.message);
             }
-            return Err(e);
+            return Err(with_put_back(e, put_back));
         }
         Ok(())
     }
@@ -1331,13 +1345,19 @@ impl AiHub {
             return Err(ToolError::invalid("The key is empty."));
         }
         let destination = keys::destination_of(&entry.config);
+        // What it replaces is kept, so a read-back that finds the old key still in use puts it back.
+        let previous = self.keys.prior(name);
         self.keys.set_for(name, key, &destination)?;
         // A keychain that refused the write can leave the fallback file holding the new key while
         // the keychain still wins with the old one. Reading back makes that a loud failure; trying
         // again after unlocking the keychain is safe.
         if self.keys.get_for(name, &destination).as_deref() != Some(key) {
-            return Err(ToolError::new(ErrorCode::NoPermission, format!("The new key for {name} wasn't used: the system keychain still has an older one."))
-                .with_remediation("Unlock the keychain, or delete this AI's entry in your keychain app, then save the key again."));
+            let put_back = self.keys.restore(name, previous);
+            return Err(with_put_back(
+                ToolError::new(ErrorCode::NoPermission, format!("The new key for {name} wasn't used: the system keychain still has an older one."))
+                    .with_remediation("Unlock the keychain, or delete this AI's entry in your keychain app, then save the key again."),
+                put_back,
+            ));
         }
         Ok(())
     }

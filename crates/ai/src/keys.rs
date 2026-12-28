@@ -85,10 +85,12 @@ enum KeychainDelete {
 }
 
 /// What a keychain read found. `Unavailable` is not `Missing`: the key may still be there.
+/// `NoKeychain` is a computer with no keychain to hold a key, so the fallback file is all there is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KeychainGet {
     Found(String),
     Missing,
+    NoKeychain,
     Unavailable,
 }
 
@@ -198,7 +200,7 @@ fn prior_from(keychain: KeychainGet, file: Result<toml::Table, ToolError>, backe
     match keychain {
         KeychainGet::Found(text) => Prior::Saved(from_keychain_text(&text)),
         KeychainGet::Unavailable => Prior::Unknown,
-        KeychainGet::Missing => match file {
+        KeychainGet::Missing | KeychainGet::NoKeychain => match file {
             Err(_) => Prior::Unknown,
             Ok(table) => match table.get(backend) {
                 None => Prior::Absent,
@@ -371,7 +373,7 @@ impl KeyStore {
         match previous {
             Prior::Saved(saved) => {
                 self.write(backend, &saved)?;
-                restore_outcome(&saved, self.record(backend))
+                restore_outcome(&saved, self.active(backend)?)
             }
             Prior::Absent => self.delete(backend),
             Prior::Unknown => Err(ToolError::new(
@@ -379,6 +381,14 @@ impl KeyStore {
                 "The earlier key couldn't be read, so the new key was kept rather than deleting a key that may be there.",
             )),
         }
+    }
+
+    /// The record that is in use for `backend` right now, as a put-back has to see it (see
+    /// [`active_from`]). The keychain is read only when this store uses one.
+    fn active(&self, backend: &str) -> Result<Option<Saved>, ToolError> {
+        let chain = if self.use_keychain { keychain::get_result(backend) } else { KeychainGet::Missing };
+        let file = self.read_file().get(backend).and_then(from_toml);
+        active_from(chain, file)
     }
 
     fn write(&self, backend: &str, saved: &Saved) -> Result<&'static str, ToolError> {
@@ -432,6 +442,24 @@ impl KeyStore {
     }
 }
 
+/// The record in use after a write: the keychain's when it holds one, else the fallback file's. A
+/// keychain that is there but can't be read may hold the replacement, so the fallback copy isn't
+/// proof of anything and the put-back is unconfirmed (an error, with what to do about it). A
+/// computer with no keychain, or one with no entry, leaves the file as the record.
+fn active_from(keychain: KeychainGet, file: Option<Saved>) -> Result<Option<Saved>, ToolError> {
+    match keychain {
+        KeychainGet::Found(text) => Ok(Some(from_keychain_text(&text))),
+        KeychainGet::Missing | KeychainGet::NoKeychain => Ok(file),
+        KeychainGet::Unavailable => Err(ToolError::new(
+            ErrorCode::NoPermission,
+            "The earlier key was written back to the key file, but the system keychain couldn't be read to confirm it's the one in use.",
+        )
+        .with_remediation(
+            "Unlock the keychain, or delete this AI's entry in your keychain app, then save the earlier key again. The copy in the key file was kept.",
+        )),
+    }
+}
+
 /// Whether a put-back of `wanted` took effect: the record active afterwards must be all of it, the
 /// key and its destination. Anything else (none, another key, or the same key bound elsewhere) means
 /// the earlier key is not the one in use. The fallback copy is left where it was, and the caller
@@ -480,12 +508,13 @@ mod keychain {
     pub fn get(backend: &str) -> Option<String> {
         match get_result(backend) {
             KeychainGet::Found(key) => Some(key),
-            KeychainGet::Missing | KeychainGet::Unavailable => None,
+            KeychainGet::Missing | KeychainGet::NoKeychain | KeychainGet::Unavailable => None,
         }
     }
 
-    /// Read the entry and say whether it was missing or the keychain couldn't answer. The two are
-    /// not interchangeable when a delete is being confirmed: an unavailable read may hide a key.
+    /// Read the entry and say whether it was missing, there is no keychain to hold it, or the
+    /// keychain couldn't answer. The last two are not interchangeable: an unavailable read may hide
+    /// a key, and a computer with no keychain holds none.
     pub fn get_result(backend: &str) -> KeychainGet {
         let b = backend.to_string();
         bounded(move || match keyring::Entry::new(SERVICE, &b) {
@@ -494,7 +523,7 @@ mod keychain {
                 Err(keyring::Error::NoEntry) => KeychainGet::Missing,
                 Err(_) => KeychainGet::Unavailable,
             }),
-            Err(_) => Some(KeychainGet::Unavailable),
+            Err(_) => Some(KeychainGet::NoKeychain),
         })
         .unwrap_or(KeychainGet::Unavailable)
     }
@@ -554,7 +583,7 @@ mod keychain {
     }
 
     pub fn get_result(_: &str) -> KeychainGet {
-        KeychainGet::Missing
+        KeychainGet::NoKeychain
     }
 
     pub fn set(_: &str, _: &str) -> bool {
@@ -848,6 +877,8 @@ mod tests {
         assert_eq!(prior_from(KeychainGet::Missing, Err(ToolError::invalid("unreadable")), "OpenAI"), Prior::Unknown);
         // Confirmed missing in both places: absent.
         assert_eq!(prior_from(KeychainGet::Missing, Ok(toml::Table::new()), "OpenAI"), Prior::Absent);
+        // No keychain on this computer holds nothing, so the file decides as it does for a missing entry.
+        assert_eq!(prior_from(KeychainGet::NoKeychain, Ok(toml::Table::new()), "OpenAI"), Prior::Absent);
 
         // A key that was saved, then an unreadable file: a rollback refuses and leaves the file alone.
         store.set_for("OpenAI", "sk-test-kept", &dest).unwrap();
@@ -879,6 +910,22 @@ mod tests {
         let elsewhere = Saved { key: "sk-test-old".into(), destination: Some(there.into()) };
         assert!(restore_outcome(&earlier, Some(elsewhere)).is_err(), "the same key bound to another destination isn't it");
         assert!(restore_outcome(&earlier, None).is_err(), "nothing active");
+    }
+
+    /// A put-back is confirmed against the record in use. A keychain that answers decides; one that
+    /// is there but unreadable may hold the replacement, so the fallback copy can't confirm the
+    /// put-back. A computer with no keychain, or no entry in it, leaves the file as the record. The
+    /// keys are synthetic.
+    #[test]
+    fn a_put_back_is_not_confirmed_by_the_file_while_the_keychain_is_unreadable() {
+        let here = "openai|https://api.openai.com/v1|";
+        let earlier = Saved { key: "sk-test-old".into(), destination: Some(here.into()) };
+        let replacement = keychain_text(&Saved { key: "sk-test-new".into(), destination: Some(here.into()) });
+        let active = active_from(KeychainGet::Found(replacement), Some(earlier.clone())).unwrap();
+        assert!(restore_outcome(&earlier, active).is_err(), "the keychain answered with the replacement");
+        assert!(active_from(KeychainGet::Unavailable, Some(earlier.clone())).is_err(), "an unreadable keychain can't confirm the file copy");
+        assert_eq!(active_from(KeychainGet::NoKeychain, Some(earlier.clone())).unwrap(), Some(earlier.clone()), "no keychain: the file is the record");
+        assert_eq!(active_from(KeychainGet::Missing, Some(earlier.clone())).unwrap(), Some(earlier.clone()), "no entry: the file is the record");
     }
 
     /// The keychain's text round-trips, and a bare key (saved before destinations) reads as such.
