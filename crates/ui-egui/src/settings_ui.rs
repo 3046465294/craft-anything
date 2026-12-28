@@ -3293,7 +3293,8 @@ mod model_options_tests {
         assert!(h.state().hub.saved_backend_key("OpenAI").unwrap(), "pasted key was saved to the key store");
         let store = KeyStore::file_only(keys_path.clone());
         // The same provider default the test added above (no base address: OpenAI's own).
-        let openai_config = BackendConfig { name: "OpenAI".into(), kind: BackendKind::Openai, model: "gpt-4o".into(), base_url: None, ssh_host: None, enabled: true };
+        let openai_config =
+            BackendConfig { name: "OpenAI".into(), kind: BackendKind::Openai, model: "gpt-4o".into(), base_url: None, ssh_host: None, enabled: true };
         assert_eq!(
             store.resolve_for_with("OpenAI", &openai_config, |v| (v == "OPENAI_API_KEY").then(|| "sk-stale-env".into())).as_deref(),
             Some("sk-custom-override"),

@@ -180,6 +180,34 @@ pub struct Saved {
     pub destination: Option<String>,
 }
 
+/// What was saved under a backend before a change, as far as it could be told. Only `Absent` is a
+/// confirmed absence; `Unknown` is a read that failed (the keychain didn't answer, or the fallback
+/// file couldn't be read), so the key may still be there and a rollback must not delete it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prior {
+    Saved(Saved),
+    Absent,
+    Unknown,
+}
+
+/// The prior record from the keychain's read and the fallback file's read. An answering keychain
+/// decides, as it does for reads, and an unanswered one is `Unknown` even when the file has an
+/// entry, since that entry may be stale. A missing keychain entry falls to the file, and only a file
+/// that was read and has no entry is a confirmed absence.
+fn prior_from(keychain: KeychainGet, file: Result<toml::Table, ToolError>, backend: &str) -> Prior {
+    match keychain {
+        KeychainGet::Found(text) => Prior::Saved(from_keychain_text(&text)),
+        KeychainGet::Unavailable => Prior::Unknown,
+        KeychainGet::Missing => match file {
+            Err(_) => Prior::Unknown,
+            Ok(table) => match table.get(backend) {
+                None => Prior::Absent,
+                Some(value) => from_toml(value).map_or(Prior::Unknown, Prior::Saved),
+            },
+        },
+    }
+}
+
 /// The keychain's text for a destination-bound key. A key with no destination stays the bare key.
 #[derive(Serialize, Deserialize)]
 struct KeychainEnvelope {
@@ -278,6 +306,12 @@ impl KeyStore {
         craft_anything_platform::write_atomic_private(&self.file, format!("{FILE_HEADER}{body}").as_bytes())
     }
 
+    /// What is saved under `backend` before a change, and whether that could be told (see [`Prior`]).
+    pub fn prior(&self, backend: &str) -> Prior {
+        let chain = if self.use_keychain { keychain::get_result(backend) } else { KeychainGet::Missing };
+        prior_from(chain, self.read_file_to_change(), backend)
+    }
+
     /// What is saved under `backend` (keychain, then fallback file), whatever it was saved for.
     pub fn record(&self, backend: &str) -> Option<Saved> {
         if self.use_keychain
@@ -327,12 +361,15 @@ impl KeyStore {
     }
 
     /// Put back what was saved under `backend` before a change that failed: that record again, or
-    /// nothing when there was none. A failure to put it back leaves the new key bound to the new
-    /// destination, which the config doesn't name, so nothing is sent with it.
-    pub fn restore(&self, backend: &str, previous: Option<Saved>) -> Result<(), ToolError> {
+    /// nothing when its absence was confirmed. When the earlier record couldn't be read, the key is
+    /// left as it is and an error says so: deleting it could remove a key that was there. A failure
+    /// to put it back leaves the new key bound to the new destination, which the config doesn't
+    /// name, so nothing is sent with it.
+    pub fn restore(&self, backend: &str, previous: Prior) -> Result<(), ToolError> {
         match previous {
-            Some(saved) => self.write(backend, &saved).map(|_| ()),
-            None => self.delete(backend),
+            Prior::Saved(saved) => self.write(backend, &saved).map(|_| ()),
+            Prior::Absent => self.delete(backend),
+            Prior::Unknown => Err(ToolError::new(ErrorCode::FileError, "The earlier key couldn't be read, so the new key was kept rather than deleting a key that may be there.")),
         }
     }
 
@@ -758,13 +795,50 @@ mod tests {
         let store = KeyStore::file_only(dir.path().join("ai-keys.toml"));
         let (old, new) = (destination_of(&openai_at(None)), destination_of(&openai_at(Some("https://other.example/v1"))));
         store.set_for("OpenAI", "sk-test-old", &old).unwrap();
-        let previous = store.record("OpenAI");
+        let previous = store.prior("OpenAI");
         store.set_for("OpenAI", "sk-test-new", &new).unwrap();
         store.restore("OpenAI", previous).unwrap();
         assert_eq!(store.get_for("OpenAI", &old).as_deref(), Some("sk-test-old"));
         assert_eq!(store.get_for("OpenAI", &new), None, "the new key is gone");
-        store.restore("OpenAI", None).unwrap();
+        store.restore("OpenAI", Prior::Absent).unwrap();
         assert!(store.record("OpenAI").is_none(), "nothing was saved before, so nothing is now");
+    }
+
+    /// A rollback deletes a key only when its absence was confirmed. A keychain that didn't answer
+    /// may still hold the earlier key, and an unreadable fallback file may hold it too: both leave
+    /// the key where it is. The key is synthetic.
+    #[test]
+    fn a_rollback_deletes_only_a_confirmed_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ai-keys.toml");
+        let store = KeyStore::file_only(file.clone());
+        let dest = destination_of(&openai_at(None));
+        // The keychain didn't answer and the file has an entry: the entry may be stale, so unknown.
+        let mut table = toml::Table::new();
+        table.insert("OpenAI".into(), to_toml(&Saved { key: "sk-test-stale".into(), destination: Some(dest.clone()) }));
+        assert_eq!(prior_from(KeychainGet::Unavailable, Ok(table), "OpenAI"), Prior::Unknown);
+        // The keychain didn't answer and nothing is in the file: still unknown, not absent.
+        assert_eq!(prior_from(KeychainGet::Unavailable, Ok(toml::Table::new()), "OpenAI"), Prior::Unknown);
+        // The keychain says missing and the file can't be read: unknown.
+        assert_eq!(prior_from(KeychainGet::Missing, Err(ToolError::invalid("unreadable")), "OpenAI"), Prior::Unknown);
+        // Confirmed missing in both places: absent.
+        assert_eq!(prior_from(KeychainGet::Missing, Ok(toml::Table::new()), "OpenAI"), Prior::Absent);
+
+        // A key that was saved, then an unreadable file: a rollback refuses and leaves the file alone.
+        store.set_for("OpenAI", "sk-test-kept", &dest).unwrap();
+        std::fs::write(&file, "not = [valid toml").unwrap();
+        let unknown = store.prior("OpenAI");
+        assert_eq!(unknown, Prior::Unknown);
+        assert!(store.restore("OpenAI", unknown).is_err(), "an unknown earlier key isn't deleted");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not = [valid toml", "the file was not overwritten");
+
+        // A key that was never saved is confirmed absent, so the rollback clears the new key.
+        let fresh = KeyStore::file_only(dir.path().join("fresh-keys.toml"));
+        let absent = fresh.prior("OpenAI");
+        assert_eq!(absent, Prior::Absent);
+        fresh.set_for("OpenAI", "sk-test-new", &dest).unwrap();
+        fresh.restore("OpenAI", absent).unwrap();
+        assert_eq!(fresh.get_for("OpenAI", &dest), None, "a confirmed absence is restored by deleting");
     }
 
     /// The keychain's text round-trips, and a bare key (saved before destinations) reads as such.

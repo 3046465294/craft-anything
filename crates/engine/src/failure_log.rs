@@ -5,7 +5,7 @@
 
 use crate::journal::scrubbed_line;
 use craft_anything_evidence::{ErrorCode, ToolError};
-use std::cmp::Reverse;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -46,22 +46,95 @@ pub struct Report {
     pub known_secrets: Vec<String>,
 }
 
-/// `text` with the known credential values hidden, then what looks like one hidden by its form.
+/// `text` with the known credential values hidden, and what looks like a credential by its form.
 /// Line breaks and spacing stay as they were. Use it for any agent output, error or command text
 /// that is written to a log or shown to the person.
+///
+/// Both kinds are found in the original text before either is replaced, so one pass can't break
+/// the other: replacing a known value first would rewrite a label such as `password` and hide the
+/// value after it from the form check. A word that holds a known value and is also secret by its
+/// form is hidden whole, so its label goes with it.
 pub fn scrubbed(text: &str, known_secrets: &[String]) -> String {
     // Every nonempty value we were given is hidden, whatever its length: we were told it is a
     // credential, and that outranks the chance of hiding ordinary text. A very short one (a single
     // character) can therefore mangle a log; that is the price of never leaking a short key. Empty
     // values are dropped, since an empty pattern would match between every character.
-    let mut known: Vec<&str> = known_secrets.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).collect();
-    // The longest first, so a secret that contains a shorter one is hidden whole.
-    known.sort_by_key(|k| Reverse(k.len()));
-    let mut out = text.to_string();
+    let known: Vec<&str> = known_secrets.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).collect();
+    // Which bytes of `text` are a known value. Overlapping occurrences count too, so "aa" in "aaa"
+    // hides all three bytes.
+    let mut known_bytes = vec![false; text.len()];
     for secret in known {
-        out = out.replace(secret, HIDDEN);
+        let mut from = 0;
+        while let Some(at) = text[from..].find(secret) {
+            let start = from + at;
+            known_bytes[start..start + secret.len()].fill(true);
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        }
     }
-    scrubbed_line(&out)
+    // The form check runs on the original words, so labels are as the program wrote them. Its words
+    // line up one for one with the input's, since it only changes text inside a word.
+    let shaped = scrubbed_line(text);
+    let shaped_words: Vec<&str> = shaped.split_whitespace().collect();
+    let words = word_ranges(text);
+    if shaped_words.len() != words.len() {
+        // Can't happen, but if it did, hiding everything is the safe answer.
+        return HIDDEN.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, shaped_word) in words.iter().zip(shaped_words) {
+        out.push_str(&text[at..range.start]);
+        let word = &text[range.clone()];
+        let mask = &known_bytes[range.clone()];
+        if !mask.contains(&true) {
+            out.push_str(shaped_word);
+        } else if shaped_word != word {
+            // A known value inside a word the form check also changed: the whole word goes.
+            out.push_str(HIDDEN);
+        } else {
+            push_masked(&mut out, word, mask);
+        }
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// The byte ranges of the whitespace-separated words in `text`.
+fn word_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut words = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(s)) => {
+                words.push(s..i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        words.push(s..text.len());
+    }
+    words
+}
+
+/// `word` with each run of masked bytes replaced by one [`HIDDEN`]. `mask` has one entry per byte of
+/// `word`; masked runs begin and end on character boundaries.
+fn push_masked(out: &mut String, word: &str, mask: &[bool]) {
+    let mut in_run = false;
+    for (i, c) in word.char_indices() {
+        if mask[i] {
+            if !in_run {
+                out.push_str(HIDDEN);
+                in_run = true;
+            }
+        } else {
+            out.push(c);
+            in_run = false;
+        }
+    }
 }
 
 fn stream(name: &str, bytes: &[u8], known_secrets: &[String]) -> String {
@@ -203,6 +276,32 @@ mod tests {
         assert_eq!(scrubbed("a\n  b", &[]), "a\n  b", "line breaks and spacing are kept");
         let empty = vec![String::new(), "  ".to_string()];
         assert_eq!(scrubbed("a b", &empty), "a b", "an empty value is not a pattern that matches everywhere");
+    }
+
+    /// A known value that sits inside a label must not stop the label's value from being hidden, and
+    /// the label is left whole or hidden whole. The value is synthetic.
+    #[test]
+    fn a_known_value_in_a_label_still_hides_the_value_after_it() {
+        let out = scrubbed("password=SYNTHETICVALUE", &["a".to_string()]);
+        assert!(!out.contains("SYNTHETICVALUE"), "the value was shown: {out}");
+        assert!(out.contains("password") || !out.contains("ssword"), "the label was broken without being hidden: {out}");
+    }
+
+    /// The other way round: a known value that runs into a word the form check hides still stops
+    /// the value on the far side of it. The values are synthetic.
+    #[test]
+    fn a_known_value_that_straddles_a_shaped_word_is_hidden_whole() {
+        let out = scrubbed("token=SYNTH-K1 SYNTH-K2 end", &["SYNTH-K1 SYNTH-K2".to_string()]);
+        assert!(!out.contains("SYNTH-K"), "a part of the known value was shown: {out}");
+        assert!(out.ends_with(" end"), "the text after it was lost: {out}");
+    }
+
+    /// Occurrences that overlap are all hidden, not only the first of each run.
+    #[test]
+    fn overlapping_known_values_are_all_hidden() {
+        let out = scrubbed("aaa b", &["aa".to_string()]);
+        assert!(!out.contains('a'), "an overlapping part was shown: {out}");
+        assert!(out.ends_with(" b"), "the other word was lost: {out}");
     }
 
     #[test]

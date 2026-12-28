@@ -943,7 +943,7 @@ impl AiHub {
         let destination = keys::destination_of(&entry.config);
         let replaced = match key.filter(|k| !k.trim().is_empty()) {
             Some(k) => {
-                let previous = self.keys.record(&name);
+                let previous = self.keys.prior(&name);
                 self.keys.set_for(&name, k.trim(), &destination)?;
                 Some(previous)
             }
