@@ -159,24 +159,77 @@ fn known_values(known: &[String]) -> impl Iterator<Item = &[u8]> {
     known.iter().map(|k| k.trim().as_bytes()).filter(|k| !k.is_empty())
 }
 
-/// `start` with the bytes from the first known value that runs on into the cut hidden. The value's
-/// first part is at the end of the head, so only a prefix of it can match there.
+/// `start` with the known values hidden where they are whole in it, and where a prefix of one runs
+/// on into the cut. Both are found in the bytes as they were, then each run of hidden bytes is
+/// replaced once, so a whole value that sits just before the cut is not left showing.
 fn hide_cut_start(start: &[u8], known: &[String]) -> Vec<u8> {
-    let from = known_values(known).flat_map(|k| (1..=k.len()).filter(move |&n| start.ends_with(&k[..n])).map(move |n| start.len() - n)).min();
-    match from {
-        Some(at) => [&start[..at], HIDDEN.as_bytes()].concat(),
-        None => start.to_vec(),
+    let mut mask = vec![false; start.len()];
+    for k in known_values(known) {
+        for at in occurrences(start, k) {
+            mask[at..at + k.len()].fill(true);
+        }
+        // A prefix of the value that ends the head is the start of an occurrence cut off by it.
+        for n in 1..=k.len() {
+            if start.ends_with(&k[..n]) {
+                mask[start.len() - n..].fill(true);
+            }
+        }
     }
+    replace_masked_bytes(start, &mask)
 }
 
-/// `end` with the bytes of the longest known value that began in the cut hidden. Its last part is
-/// at the start of the tail, so only a suffix of the value can match there.
+/// `end` with the known values hidden where they are whole in it, and where a suffix of one runs
+/// back into the cut. As in [`hide_cut_start`], the masks are combined before anything is replaced.
 fn hide_cut_end(end: &[u8], known: &[String]) -> Vec<u8> {
-    let longest = known_values(known).flat_map(|k| (1..=k.len()).filter(move |&n| end.starts_with(&k[k.len() - n..]))).max();
-    match longest {
-        Some(n) => [HIDDEN.as_bytes(), &end[n..]].concat(),
-        None => end.to_vec(),
+    let mut mask = vec![false; end.len()];
+    for k in known_values(known) {
+        for at in occurrences(end, k) {
+            mask[at..at + k.len()].fill(true);
+        }
+        // A suffix of the value at the start of the tail is the end of an occurrence the cut split.
+        for n in 1..=k.len() {
+            if end.starts_with(&k[k.len() - n..]) {
+                mask[..n].fill(true);
+            }
+        }
     }
+    replace_masked_bytes(end, &mask)
+}
+
+/// The start of each occurrence of `needle` in `haystack`, overlapping ones included.
+fn occurrences(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    haystack.windows(needle.len()).enumerate().filter(|(_, w)| *w == needle).map(|(at, _)| at).collect()
+}
+
+/// `bytes` with each run of masked bytes replaced by one [`HIDDEN`].
+fn replace_masked_bytes(bytes: &[u8], mask: &[bool]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_run = false;
+    for (&b, &masked) in bytes.iter().zip(mask) {
+        if masked {
+            if !in_run {
+                out.extend_from_slice(HIDDEN.as_bytes());
+                in_run = true;
+            }
+        } else {
+            out.push(b);
+            in_run = false;
+        }
+    }
+    out
+}
+
+/// A captured stream's head and, when more was printed than its cap, its kept end, with the known
+/// values hidden in each. The cut between them is handled as [`kept_output`] handles it, so a value
+/// that straddles it is hidden whole, not left as a fragment. An end that is empty means nothing was
+/// cut, and the head is the whole stream.
+pub fn scrubbed_parts(start: &[u8], end: &[u8], known_secrets: &[String]) -> (Vec<u8>, Vec<u8>) {
+    if end.is_empty() {
+        return (scrubbed(&String::from_utf8_lossy(start), known_secrets).into_bytes(), Vec::new());
+    }
+    let start = hide_cut_start(start, known_secrets);
+    let end = hide_cut_end(end, known_secrets);
+    (scrubbed(&String::from_utf8_lossy(&start), known_secrets).into_bytes(), scrubbed(&String::from_utf8_lossy(&end), known_secrets).into_bytes())
 }
 
 fn stream(name: &str, bytes: &[u8], known_secrets: &[String]) -> String {
@@ -369,6 +422,23 @@ mod tests {
             assert!(!text.contains(part), "{part} reached the log: {text}");
         }
         assert!(text.contains("diagnostic one") && text.contains("and then diagnostic two"), "ordinary output was lost: {text}");
+    }
+
+    /// A whole known value at the head's edge is hidden whole, and the fragment that runs into the
+    /// cut goes with it. Matching only the fragment would leave the start of the value showing.
+    #[test]
+    fn a_whole_value_at_the_head_edge_is_hidden_with_its_fragment() {
+        let out = String::from_utf8_lossy(&hide_cut_start(b"ordinary ababa", &["abab".to_string()])).into_owned();
+        assert!(out.starts_with("ordinary "), "the ordinary text was lost: {out}");
+        assert!(!out.contains("ab"), "a part of the known value was shown: {out}");
+    }
+
+    /// The same at the tail's edge: a whole value that begins the tail, with a fragment after it.
+    #[test]
+    fn a_whole_value_at_the_tail_edge_is_hidden_with_its_fragment() {
+        let out = String::from_utf8_lossy(&hide_cut_end(b"babab end", &["abab".to_string()])).into_owned();
+        assert!(out.ends_with(" end"), "the text after it was lost: {out}");
+        assert!(!out.contains("ab"), "a part of the known value was shown: {out}");
     }
 
     #[test]

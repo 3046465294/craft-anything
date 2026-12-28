@@ -1816,9 +1816,13 @@ impl FailureContext {
         }
     }
 
-    fn exit_event(&self, agent: &str, out: &craft_anything_platform::Output) -> AgentEvent {
+    fn exit_event(&self, agent: &str, captured: &craft_anything_platform::Output) -> AgentEvent {
+        // Hidden before anything is clipped: a clip that cuts through the credential would leave a
+        // fragment of it at the start of a line, where the value itself no longer matches.
+        let out = &self.scrubbed_output(captured);
         let name = display_for(agent);
-        let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&self.command));
+        let command = self.scrubbed(&self.command);
+        let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&command));
         let excerpt = craft_anything_platform::process::output_excerpt(&out.end_text());
         let (message, remediation) = match self.ssh_failure(out) {
             Some(f) => {
@@ -1832,7 +1836,7 @@ impl FailureContext {
         // event is built, since the event sink doesn't scrub.
         let message = self.scrubbed(&message);
         let mut remediation = self.scrubbed(&remediation);
-        let (log, unsaved) = self.save(agent, Some(out), Some(&message));
+        let (log, unsaved) = self.save(agent, Some(captured), Some(&message));
         if let Some(u) = unsaved {
             remediation.push_str(&format!("\n\n{u}"));
         }
@@ -1857,6 +1861,14 @@ impl FailureContext {
     /// `text` with the run's credential hidden, for anything that goes into an error event.
     fn scrubbed(&self, text: &str) -> String {
         crate::failure_log::scrubbed(text, &self.known_secrets)
+    }
+
+    /// `out` with the run's credential hidden in each stream and its kept end, so what is read from
+    /// it (the excerpt, the diagnosis, the message) is already clean before any line is clipped.
+    fn scrubbed_output(&self, out: &craft_anything_platform::Output) -> craft_anything_platform::Output {
+        let (stdout, stdout_tail) = crate::failure_log::scrubbed_parts(&out.stdout, &out.stdout_tail, &self.known_secrets);
+        let (stderr, stderr_tail) = crate::failure_log::scrubbed_parts(&out.stderr, &out.stderr_tail, &self.known_secrets);
+        craft_anything_platform::Output { stdout, stdout_tail, stderr, stderr_tail, ..out.clone() }
     }
 }
 
@@ -3265,6 +3277,29 @@ mod tests {
         assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
         assert!(message.contains("as expired"), "{message}");
         assert!(help.contains("in settings, then try again"), "{help}");
+    }
+
+    /// A line too long to show whole is clipped to its last characters. Here the clip falls inside
+    /// the credential, so the piece after the cut is left; no piece of the credential may reach the
+    /// message or the fix shown, and the text after the credential is kept. The value is synthetic.
+    #[test]
+    fn a_credential_split_by_the_line_clip_is_not_shown_in_the_error() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        c.command = "claude --verbose".into();
+        let line = format!("{SECRET}{}real reason", " ".repeat(280));
+        let ev = c.exit_event("claude-code", &failed(3, &format!("first\n{line}\n")));
+        let AgentEvent::Error { message, remediation, .. } = ev else { panic!("not an error") };
+        let help = remediation.unwrap();
+        for start in 1..SECRET.len() {
+            let fragment = &SECRET[start..];
+            if fragment.len() < 6 {
+                continue;
+            }
+            assert!(!message.contains(fragment) && !help.contains(fragment), "{fragment} was shown: {message} / {help}");
+        }
+        assert!(message.contains("real reason") && help.contains("real reason"), "the text after the credential was lost: {message} / {help}");
     }
 
     #[test]
