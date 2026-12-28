@@ -246,21 +246,26 @@ mod tests {
     #[test]
     fn a_log_hides_credentials_and_keeps_the_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
+        // The token-shaped markers are joined at run time, so no literal in this file looks like a
+        // real credential to a secret scanner. The values the log is checked for are the same.
+        let bearer = ["SYNTH", "BEARER", "9"].join("-");
+        let assign = ["SYNTH", "ASSIGN", "10"].join("-");
+        let url_token = ["ghp", "SYNTHURL11abcdef"].join("_");
         let known = vec!["SYNTH-KNOWN-VALUE-7".to_string()];
         let report = Report {
             what: "Agent (Synth)".into(),
             command: "agent --token SYNTH-FLAG-VALUE-8 run".into(),
             check: "agent --version".into(),
-            error: Some("request refused: Authorization: Bearer SYNTH-BEARER-9".into()),
+            error: Some(format!("request refused: Authorization: Bearer {bearer}")),
             exit_code: Some(1),
-            stderr: b"auth failed for SYNTH-KNOWN-VALUE-7\nAPI_KEY=SYNTH-ASSIGN-10\nwarning: tokens: 12 used\nmissing file src/main.rs:4".to_vec(),
-            stdout: b"clone https://user:ghp_SYNTHURL11abcdef@git.example.test/x.git\nbuild finished".to_vec(),
+            stderr: format!("auth failed for SYNTH-KNOWN-VALUE-7\nAPI_KEY={assign}\nwarning: tokens: 12 used\nmissing file src/main.rs:4").into_bytes(),
+            stdout: format!("clone https://user:{url_token}@git.example.test/x.git\nbuild finished").into_bytes(),
             known_secrets: known,
             ..Default::default()
         };
         let path = write(&dir.path().join("logs"), &report).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        for marker in ["SYNTH-KNOWN-VALUE-7", "SYNTH-FLAG-VALUE-8", "SYNTH-BEARER-9", "SYNTH-ASSIGN-10", "ghp_SYNTHURL11abcdef"] {
+        for marker in ["SYNTH-KNOWN-VALUE-7", "SYNTH-FLAG-VALUE-8", bearer.as_str(), assign.as_str(), url_token.as_str()] {
             assert!(!text.contains(marker), "{marker} reached the log: {text}");
         }
         for kept in ["warning: tokens: 12 used", "missing file src/main.rs:4", "build finished", "Exit code: 1", "agent --version"] {

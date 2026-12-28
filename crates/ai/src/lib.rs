@@ -943,8 +943,23 @@ impl AiHub {
         let destination = keys::destination_of(&entry.config);
         let replaced = match key.filter(|k| !k.trim().is_empty()) {
             Some(k) => {
+                let k = k.trim();
                 let previous = self.keys.prior(&name);
-                self.keys.set_for(&name, k.trim(), &destination)?;
+                self.keys.set_for(&name, k, &destination)?;
+                // A legacy bare keychain entry can still win over the fallback file, and then the
+                // key saved here is not the one this backend reads. Checked before the config is
+                // saved, so a backend is never added with no usable key.
+                if self.keys.get_for(&name, &destination).as_deref() != Some(k) {
+                    let rollback = match self.keys.restore(&name, previous) {
+                        Ok(()) => String::new(),
+                        Err(e) => format!(" Putting the earlier key back failed too: {}", e.message),
+                    };
+                    return Err(ToolError::new(
+                        ErrorCode::NoPermission,
+                        format!("The key for {name} wasn't used: the system keychain still has an older one.{rollback}"),
+                    )
+                    .with_remediation("Unlock the keychain, or delete this AI's entry in your keychain app, then add the backend again."));
+                }
                 Some(previous)
             }
             None => None,

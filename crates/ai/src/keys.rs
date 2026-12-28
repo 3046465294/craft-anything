@@ -364,12 +364,20 @@ impl KeyStore {
     /// nothing when its absence was confirmed. When the earlier record couldn't be read, the key is
     /// left as it is and an error says so: deleting it could remove a key that was there. A failure
     /// to put it back leaves the new key bound to the new destination, which the config doesn't
-    /// name, so nothing is sent with it.
+    /// name, so nothing is sent with it. The put-back counts only when the record that is active
+    /// afterwards is the earlier one: a keychain that still answers with the new key wins over the
+    /// fallback file, and then the earlier key is not in use.
     pub fn restore(&self, backend: &str, previous: Prior) -> Result<(), ToolError> {
         match previous {
-            Prior::Saved(saved) => self.write(backend, &saved).map(|_| ()),
+            Prior::Saved(saved) => {
+                self.write(backend, &saved)?;
+                restore_outcome(&saved, self.record(backend))
+            }
             Prior::Absent => self.delete(backend),
-            Prior::Unknown => Err(ToolError::new(ErrorCode::FileError, "The earlier key couldn't be read, so the new key was kept rather than deleting a key that may be there.")),
+            Prior::Unknown => Err(ToolError::new(
+                ErrorCode::FileError,
+                "The earlier key couldn't be read, so the new key was kept rather than deleting a key that may be there.",
+            )),
         }
     }
 
@@ -422,6 +430,23 @@ impl KeyStore {
         }
         Ok(())
     }
+}
+
+/// Whether a put-back of `wanted` took effect: the record active afterwards must be all of it, the
+/// key and its destination. Anything else (none, another key, or the same key bound elsewhere) means
+/// the earlier key is not the one in use. The fallback copy is left where it was, and the caller
+/// says so.
+fn restore_outcome(wanted: &Saved, active: Option<Saved>) -> Result<(), ToolError> {
+    if active.as_ref() == Some(wanted) {
+        return Ok(());
+    }
+    Err(ToolError::new(
+        ErrorCode::FileError,
+        "The earlier key was written back to the key file, but the system keychain still holds a different key, so the earlier key isn't in use.",
+    )
+    .with_remediation(
+        "Unlock the keychain, or delete this AI's entry in your keychain app, then save the earlier key again. The copy in the key file was kept.",
+    ))
 }
 
 /// Whether a keychain delete is confirmed: its own result, or, when the keychain couldn't be
@@ -839,6 +864,21 @@ mod tests {
         fresh.set_for("OpenAI", "sk-test-new", &dest).unwrap();
         fresh.restore("OpenAI", absent).unwrap();
         assert_eq!(fresh.get_for("OpenAI", &dest), None, "a confirmed absence is restored by deleting");
+    }
+
+    /// A put-back counts only when the record active afterwards is the earlier one in full. A keychain
+    /// still holding the replacement, or the same key bound to another destination, is an error. The
+    /// keys are synthetic.
+    #[test]
+    fn a_put_back_counts_only_when_the_earlier_record_is_active() {
+        let (here, there) = ("openai|https://api.openai.com/v1|", "openai|https://other.example/v1|");
+        let earlier = Saved { key: "sk-test-old".into(), destination: Some(here.into()) };
+        assert!(restore_outcome(&earlier, Some(earlier.clone())).is_ok());
+        let replacement = Saved { key: "sk-test-new".into(), destination: Some(here.into()) };
+        assert!(restore_outcome(&earlier, Some(replacement)).is_err(), "the keychain still holds the replacement");
+        let elsewhere = Saved { key: "sk-test-old".into(), destination: Some(there.into()) };
+        assert!(restore_outcome(&earlier, Some(elsewhere)).is_err(), "the same key bound to another destination isn't it");
+        assert!(restore_outcome(&earlier, None).is_err(), "nothing active");
     }
 
     /// The keychain's text round-trips, and a bare key (saved before destinations) reads as such.
