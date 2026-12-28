@@ -56,8 +56,8 @@ pub fn key_auth_method(agent: &str) -> Option<&'static str> {
 
 /// The backend's stored key for an agent the host authenticates (`ACP_KEY_AGENTS`); `None` for
 /// every other agent, so the keychain is never asked for a key nobody would use.
-pub fn key_for(store: &crate::KeyStore, agent: &str, backend: &str, kind: crate::BackendKind) -> Option<String> {
-    key_auth_method(agent).and_then(|_| store.resolve(backend, kind))
+pub fn key_for(store: &crate::KeyStore, agent: &str, config: &crate::BackendConfig) -> Option<String> {
+    key_auth_method(agent).and_then(|_| store.get_for(&config.name, &crate::keys::destination_of(config)))
 }
 /// The arguments after `agent`'s ACP ones that pick `model`; none when its ACP mode isn't known
 /// to take one.
@@ -422,6 +422,11 @@ impl AcpCore {
         if rest.is_empty() { Vec::new() } else { vec![Out::Event(AgentEvent::Status { text: rest.to_string() })] }
     }
 
+    /// The stored key this conversation sent, which an agent's output or error must not show.
+    fn known_secrets(&self) -> Vec<String> {
+        self.auth.iter().map(|(_, key)| key.clone()).collect()
+    }
+
     fn fail(&mut self, message: String, remediation: Option<String>) -> Vec<Out> {
         self.queued.clear();
         vec![Out::Event(AgentEvent::Error { message, remediation, log: None }), self.turn_done(), Out::TurnEnded]
@@ -443,7 +448,8 @@ impl AcpCore {
     fn response(&mut self, id: u64, msg: &Value) -> Vec<Out> {
         let Some(kind) = self.pending.remove(&id) else { return Vec::new() };
         if let Some(err) = msg.get("error") {
-            let text = err.get("message").and_then(Value::as_str).unwrap_or("an error");
+            // The agent's own words are shown to the person, so the key it was sent is hidden first.
+            let text = craft_anything_engine::failure_log::scrubbed(err.get("message").and_then(Value::as_str).unwrap_or("an error"), &self.known_secrets());
             // A session that can't be continued starts afresh rather than failing the message —
             // unless a builder's resume was refused: then the turn fails marked lost and the run
             // sends the brief to a new session, not a follow-up to an empty one.
@@ -1043,12 +1049,18 @@ impl Conversation for AcpConversation {
             self.busy.store(false, Ordering::SeqCst);
             let ready = self.lock().as_ref().is_some_and(|s| s.core.ready);
             self.failure = Some(TurnFailure::new(if ready { FailureKind::Transient } else { FailureKind::Unknown }));
-            let tail = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            let known = self.auth.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>();
+            let tail_raw = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
             events.extend(self.rx.try_iter());
             // What it was thinking when it stopped, before the error.
             let thought = self.lock().as_mut().map(|s| s.core.end_thought()).unwrap_or_default();
             events.extend(thought.into_iter().filter_map(|o| if let Out::Event(e) = o { Some(e) } else { None }));
-            let command = craft_anything_platform::process::printable_command(std::ffi::OsStr::new(&self.program), &self.args);
+            // What the agent printed is hidden of the key it was sent before it is shown or logged.
+            let tail = craft_anything_engine::failure_log::scrubbed(&tail_raw, &known);
+            let command = craft_anything_engine::failure_log::scrubbed(
+                &craft_anything_platform::process::printable_command(std::ffi::OsStr::new(&self.program), &self.args),
+                &known,
+            );
             let check = format!("{} --version", crate::ssh::shell_quote(&self.program));
             let log = self.logs.as_ref().and_then(|dir| {
                 let report = crate::failure_log::Report {
@@ -1057,7 +1069,8 @@ impl Conversation for AcpConversation {
                     check: check.clone(),
                     error: Some("It stopped in the middle of a message.".into()),
                     cwd: Some(self.cwd.clone()),
-                    stderr: tail.clone().into_bytes(),
+                    stderr: tail_raw.clone().into_bytes(),
+                    known_secrets: known.clone(),
                     ..Default::default()
                 };
                 crate::failure_log::write(dir, &report).map_err(|e| log::warn!("couldn't write a failure log: {e}")).ok()
@@ -1242,10 +1255,21 @@ mod tests {
     #[test]
     fn key_for_resolves_only_for_key_auth_agents() {
         let store = crate::KeyStore::file_only(std::env::temp_dir().join(format!("ca-key-for-{}.toml", std::process::id())));
-        store.set("Devin", "sk-dev").unwrap();
-        assert_eq!(key_for(&store, "devin", "Devin", crate::BackendKind::AgentCli).as_deref(), Some("sk-dev"));
-        assert!(key_for(&store, "gemini-cli", "Devin", crate::BackendKind::AgentCli).is_none(), "not a key agent: store is never asked");
-        assert!(key_for(&store, "devin", "Other", crate::BackendKind::AgentCli).is_none(), "no key stored for the backend");
+        let devin = crate::BackendConfig {
+            name: "Devin".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "devin".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        store.set_for("Devin", "sk-dev", &crate::keys::destination_of(&devin)).unwrap();
+        assert_eq!(key_for(&store, "devin", &devin).as_deref(), Some("sk-dev"));
+        assert!(key_for(&store, "gemini-cli", &devin).is_none(), "not a key agent: store is never asked");
+        let other = crate::BackendConfig { name: "Other".into(), ..devin.clone() };
+        assert!(key_for(&store, "devin", &other).is_none(), "no key stored for the backend");
+        let moved = crate::BackendConfig { ssh_host: Some("studio".into()), ..devin };
+        assert!(key_for(&store, "devin", &moved).is_none(), "a key saved for this computer isn't sent to another");
     }
 
     #[test]
@@ -1256,6 +1280,21 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"oauth-personal","name":"Log in with Google"},{"id":"api-key","name":"API key"}]}}"#,
         ));
         assert_eq!(new[0]["method"], "session/new", "no authenticate: this agent takes no stored key");
+    }
+
+    /// What an agent prints back is shown to the person, so the key it was sent never appears in
+    /// the error it returns, while the agent's own words do.
+    #[test]
+    fn an_agents_error_text_never_shows_the_key_it_was_sent() {
+        let key = "sk-synth-acp-key-0001";
+        let mut c = core(None).with_auth(Some(("devin-browser".into(), key.into())));
+        c.start();
+        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"devin-browser","name":"Log in with browser"}]}}"#);
+        c.line(r#"{"jsonrpc":"2.0","id":2,"result":null}"#);
+        let outs = c.line(&format!(r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":-32603,"message":"rejected {key} for the session"}}}}"#));
+        let shown = format!("{:?}", events(outs));
+        assert!(!shown.contains(key), "{shown}");
+        assert!(shown.contains("for the session"), "the agent's own words survive: {shown}");
     }
 
     /// Devin advertises `devin-browser`; the backend's stored key authenticates with it before a

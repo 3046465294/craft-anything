@@ -43,6 +43,13 @@ pub(super) struct SpendWatch {
     /// The agent's last try reported no cost it was billed (R5.3): one more isn't started without
     /// the check on a cost that isn't known.
     pub last_try_cost_unknown: bool,
+    /// A coding agent whose billing can't be found out under a project limit (its sign-in check doesn't
+    /// say, or can't; or it signs in with a saved key whose cost the agent doesn't report): the limit
+    /// can't be held to it, so no turn starts until the person allows it to go on without the limit
+    /// ([`unenforced_allowed`](Self::unenforced_allowed)).
+    pub billing_unknown: bool,
+    /// The person allowed a build with unknown billing to go on without the limit, for this run.
+    pub unenforced_allowed: bool,
 }
 
 impl SpendWatch {
@@ -245,6 +252,11 @@ pub(super) enum Spend {
     UnknownPrice {
         limit: f64,
     },
+    /// A coding agent's billing isn't known, so the limit can't be held to its requests: the build
+    /// waits for the person to allow it to go on without the limit (or stops, under Auto mode).
+    BillingUnknown {
+        limit: f64,
+    },
     /// The project's spending ledger can't be read or changed, so what requests under way have
     /// reserved isn't known.
     HoldsUnreadable {
@@ -261,6 +273,18 @@ pub(super) enum Spend {
 /// The decision before a builder turn, from the project's limit, its usage record and what the
 /// run saw. A builder not billed to a key is never stopped, whatever can or can't be read.
 pub(super) fn before_turn(limit: LimitRead, usage: UsageRead, watch: &SpendWatch) -> Spend {
+    if watch.billing_unknown {
+        // The person allowed the build to go on without the limit: it isn't checked for this run.
+        if watch.unenforced_allowed {
+            return Spend::Go;
+        }
+        return match limit {
+            LimitRead::Unreadable => Spend::ProjectUnreadable,
+            LimitRead::Known(None) => Spend::Go,
+            // Zero included: no request is sent before the person decides.
+            LimitRead::Known(Some(limit)) => Spend::BillingUnknown { limit },
+        };
+    }
     if !watch.key_billed {
         return Spend::Go;
     }
@@ -405,6 +429,13 @@ impl Spend {
                     usd(limit)
                 ),
             ),
+            Spend::BillingUnknown { limit } => (
+                "Keep building without this project's spending limit being held to the agent".to_string(),
+                format!(
+                    "This project has a {} spending limit, but Craft Anything can't tell whether this coding agent is billed to an API key or to a subscription, so the limit may not hold its builds. Allow to carry on without the limit; don't allow to stop the build here.",
+                    usd(limit)
+                ),
+            ),
         }
     }
 
@@ -491,6 +522,16 @@ impl Spend {
                 format!("The build stopped: {LEDGER_FILE} can't be read or changed, so what requests under way have reserved against this project's {} spending limit isn't known.", usd(limit)),
             )
             .with_remediation(format!("If no build of this project is running, remove {LEDGER_FILE} from the project folder, then press Try again.")),
+            Spend::BillingUnknown { limit } => ToolError::new(
+                ErrorCode::OverLimit,
+                format!(
+                    "The build didn't start: this project's {} spending limit can't be held to this coding agent, because Craft Anything can't tell whether it is billed to an API key.",
+                    usd(limit)
+                ),
+            )
+            .with_remediation(
+                "To let this build go on without the limit, allow it on the card when it asks (not in Auto mode). Or use an AI whose billing Craft Anything can check: an API key saved in Settings → AI, or a plan the agent reports. Then press Try again.",
+            ),
         }
     }
 }
@@ -536,6 +577,24 @@ mod tests {
         // A project record that can't be read stops a build on a key, never one that isn't.
         assert_eq!(before_turn(LimitRead::Unreadable, billed(0.0), &key), Spend::ProjectUnreadable);
         assert_eq!(before_turn(LimitRead::Unreadable, UsageRead::Unreadable, &plan), Spend::Go);
+    }
+
+    /// A coding agent whose billing can't be told (a key it signs in with, or an unknown sign-in)
+    /// under a limit, zero included, sends nothing before the person allows it to go on without the
+    /// limit. A plan's build, or one with no limit, is never held.
+    #[test]
+    fn an_agent_of_unknown_billing_waits_for_the_choice_under_a_limit() {
+        let unknown = SpendWatch { billing_unknown: true, ..SpendWatch::default() };
+        for zero_or_more in [0.0, 10.0] {
+            let limit = LimitRead::Known(Some(zero_or_more));
+            assert!(matches!(before_turn(limit, billed(0.0), &unknown), Spend::BillingUnknown { .. }), "{zero_or_more}");
+        }
+        assert!(matches!(before_turn(LimitRead::Unreadable, billed(0.0), &unknown), Spend::ProjectUnreadable));
+        assert_eq!(before_turn(LimitRead::Known(None), billed(0.0), &unknown), Spend::Go, "no limit");
+        let allowed = SpendWatch { unenforced_allowed: true, ..unknown };
+        assert_eq!(before_turn(LimitRead::Known(Some(0.0)), billed(0.0), &allowed), Spend::Go, "the choice was made");
+        let plan = SpendWatch::default();
+        assert_eq!(before_turn(LimitRead::Known(Some(0.0)), billed(0.0), &plan), Spend::Go, "a subscription's build keeps working under a limit");
     }
 
     /// With a limit set, a cost that isn't known never counts as money left.

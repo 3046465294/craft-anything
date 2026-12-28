@@ -1748,6 +1748,8 @@ struct FailureContext {
     backend: String,
     cwd: Option<PathBuf>,
     logs: Option<PathBuf>,
+    /// The credential the run was given, which the log must not show.
+    known_secrets: Vec<String>,
 }
 
 impl FailureContext {
@@ -1774,6 +1776,7 @@ impl FailureContext {
             backend: spec.config.name.clone(),
             cwd: spec.project.clone().filter(|_| host.is_none()),
             logs: spec.logs.clone(),
+            known_secrets: spec.key.iter().cloned().collect(),
         }
     }
 
@@ -1807,6 +1810,7 @@ impl FailureContext {
             duration: out.map(|o| o.duration),
             stdout: out.map(|o| kept_output(&o.stdout, &o.stdout_tail)).unwrap_or_default(),
             stderr: out.map(|o| kept_output(&o.stderr, &o.stderr_tail)).unwrap_or_default(),
+            known_secrets: self.known_secrets.clone(),
         };
         match crate::failure_log::write(dir, &report) {
             Ok(path) => {

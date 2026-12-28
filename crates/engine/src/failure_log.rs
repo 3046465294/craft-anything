@@ -3,7 +3,9 @@
 //! owner. The person's message is never written, and secret-looking flags are masked
 //! ([`craft_anything_platform::process::printable_command`]).
 
+use crate::journal::scrubbed_line;
 use craft_anything_evidence::{ErrorCode, ToolError};
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -12,6 +14,9 @@ use std::time::Duration;
 const KEEP: usize = 50;
 /// The most of each output stream kept in a log.
 const MAX_STREAM_BYTES: usize = 256 * 1024;
+/// Known credential values shorter than this aren't searched for: a short one would hide ordinary text.
+const MIN_KNOWN_SECRET: usize = 6;
+const HIDDEN: &str = "[hidden]";
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -38,25 +43,48 @@ pub struct Report {
     pub duration: Option<Duration>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Credential values the run was given (a key sent to the agent). They are hidden wherever they
+    /// appear in the log, whatever shape they have.
+    pub known_secrets: Vec<String>,
 }
 
-fn stream(name: &str, bytes: &[u8]) -> String {
+/// `text` with the known credential values hidden, then what looks like one hidden by its form.
+/// Line breaks and spacing stay as they were. Use it for any agent output, error or command text
+/// that is written to a log or shown to the person.
+pub fn scrubbed(text: &str, known_secrets: &[String]) -> String {
+    let mut known: Vec<&str> = known_secrets.iter().map(|k| k.trim()).filter(|k| k.len() >= MIN_KNOWN_SECRET).collect();
+    // The longest first, so a secret that contains a shorter one is hidden whole.
+    known.sort_by_key(|k| Reverse(k.len()));
+    let mut out = text.to_string();
+    for secret in known {
+        out = out.replace(secret, HIDDEN);
+    }
+    scrubbed_line(&out)
+}
+
+fn stream(name: &str, bytes: &[u8], known_secrets: &[String]) -> String {
     if bytes.is_empty() {
         return format!("--- {name}: empty ---\n");
     }
-    let start = bytes.len().saturating_sub(MAX_STREAM_BYTES);
-    let kept = String::from_utf8_lossy(bytes.get(start..).unwrap_or_default());
-    let note = if start > 0 { format!(" (the last {} of {} bytes kept)", bytes.len() - start, bytes.len()) } else { String::new() };
+    // Hidden before the cut, so a secret that straddles it can't be left half-shown.
+    let text = scrubbed(&String::from_utf8_lossy(bytes), known_secrets);
+    let mut start = text.len().saturating_sub(MAX_STREAM_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let kept = text.get(start..).unwrap_or_default();
+    let note = if start > 0 { format!(" (the last {} of {} bytes kept)", text.len() - start, text.len()) } else { String::new() };
     format!("--- {name}{note} ---\n{kept}\n")
 }
 
 fn render(r: &Report, date: &str, time: &str) -> String {
-    let mut s = format!("Craft Anything {} failure log\nWhen: {date} {time} UTC\nWhat: {}\n", env!("CARGO_PKG_VERSION"), r.what);
+    let known = &r.known_secrets;
+    let mut s = format!("Craft Anything {} failure log\nWhen: {date} {time} UTC\nWhat: {}\n", env!("CARGO_PKG_VERSION"), scrubbed(&r.what, known));
     if let Some(d) = &r.diagnosis {
-        s.push_str(&format!("Diagnosis: {d}\n"));
+        s.push_str(&format!("Diagnosis: {}\n", scrubbed(d, known)));
     }
     if let Some(e) = &r.error {
-        s.push_str(&format!("Error: {e}\n"));
+        s.push_str(&format!("Error: {}\n", scrubbed(e, known)));
     }
     if let Some(c) = r.exit_code {
         s.push_str(&format!("Exit code: {c}\n"));
@@ -67,10 +95,10 @@ fn render(r: &Report, date: &str, time: &str) -> String {
     if let Some(c) = &r.cwd {
         s.push_str(&format!("Working folder: {}\n", c.display()));
     }
-    s.push_str(&format!("\nTo test the program:\n{}\n\nWhat ran (the message is left out):\n{}\n\n", r.check, r.command));
-    s.push_str(&stream("stderr", &r.stderr));
+    s.push_str(&format!("\nTo test the program:\n{}\n\nWhat ran (the message is left out):\n{}\n\n", scrubbed(&r.check, known), scrubbed(&r.command, known)));
+    s.push_str(&stream("stderr", &r.stderr, known));
     s.push('\n');
-    s.push_str(&stream("stdout", &r.stdout));
+    s.push_str(&stream("stdout", &r.stdout, known));
     s
 }
 
@@ -134,8 +162,43 @@ mod tests {
     fn long_output_keeps_its_end_and_says_so() {
         let mut out = vec![b'a'; MAX_STREAM_BYTES + 10];
         out.extend_from_slice(b"the end");
-        let s = stream("stderr", &out);
+        let s = stream("stderr", &out, &[]);
         assert!(s.ends_with("the end\n") && s.contains("the last") && s.len() < MAX_STREAM_BYTES + 100);
+    }
+
+    /// Synthetic markers in a run's output, error and command never reach the log; ordinary
+    /// diagnostic text does. The markers are not real credentials.
+    #[test]
+    fn a_log_hides_credentials_and_keeps_the_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = vec!["SYNTH-KNOWN-VALUE-7".to_string()];
+        let report = Report {
+            what: "Agent (Synth)".into(),
+            command: "agent --token SYNTH-FLAG-VALUE-8 run".into(),
+            check: "agent --version".into(),
+            error: Some("request refused: Authorization: Bearer SYNTH-BEARER-9".into()),
+            exit_code: Some(1),
+            stderr: b"auth failed for SYNTH-KNOWN-VALUE-7\nAPI_KEY=SYNTH-ASSIGN-10\nwarning: tokens: 12 used\nmissing file src/main.rs:4".to_vec(),
+            stdout: b"clone https://user:ghp_SYNTHURL11abcdef@git.example.test/x.git\nbuild finished".to_vec(),
+            known_secrets: known,
+            ..Default::default()
+        };
+        let path = write(&dir.path().join("logs"), &report).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for marker in ["SYNTH-KNOWN-VALUE-7", "SYNTH-FLAG-VALUE-8", "SYNTH-BEARER-9", "SYNTH-ASSIGN-10", "ghp_SYNTHURL11abcdef"] {
+            assert!(!text.contains(marker), "{marker} reached the log: {text}");
+        }
+        for kept in ["warning: tokens: 12 used", "missing file src/main.rs:4", "build finished", "Exit code: 1", "agent --version"] {
+            assert!(text.contains(kept), "{kept} was lost: {text}");
+        }
+    }
+
+    #[test]
+    fn known_values_are_hidden_longest_first_and_short_ones_are_not_searched() {
+        let known = vec!["abc".to_string(), "SYNTH-LONG-KEY-12".to_string(), "SYNTH-LONG".to_string()];
+        let out = scrubbed("a SYNTH-LONG-KEY-12 b abc c", &known);
+        assert_eq!(out, "a [hidden] b abc c", "the short value is left; the long one is hidden whole");
+        assert_eq!(scrubbed("a\n  b", &[]), "a\n  b", "line breaks and spacing are kept");
     }
 
     #[test]

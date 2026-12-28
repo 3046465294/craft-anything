@@ -1494,15 +1494,15 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             let checked = craft_anything_ai::cli_agents::adapter_for(&b.model).remote_billing_check();
             Some(trf(
                 if checked {
-                    "{builder} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count."
+                    "{builder} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count. If the answer can't be read, a build asks first whether to go on without this limit."
                 } else {
-                    "{builder} runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds."
+                    "{builder} runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds. A build asks first whether to go on without it."
                 },
                 &[("builder", &b.name)],
             ))
         }
         craft_anything_ai::Billing::AgentSignIn => Some(trf(
-            "If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count.",
+            "If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count. If it can't be told which, a build asks first whether to go on without this limit.",
             &[("builder", &b.name)],
         )),
         craft_anything_ai::Billing::OwnServer => {

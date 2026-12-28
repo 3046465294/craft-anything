@@ -1,11 +1,12 @@
 //! API keys: the OS keychain first, then a clearly labelled owner-only fallback file, then the
 //! usual environment variables. Keys are never logged or written to project files.
 
-use crate::BackendKind;
+use crate::{BackendConfig, BackendKind, anthropic, openai};
 use craft_anything_engine::tools::asset_tools::AssetKeys;
 use craft_anything_engines::assets::{AssetProvider, AssetProviders};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -91,6 +92,139 @@ enum KeychainGet {
     Unavailable,
 }
 
+/// The destination a backend's key is sent to: its provider, the address it goes to (normalized, so
+/// one place always gives one text) and the SSH host it is reached through. A saved key is recorded
+/// with the destination it was entered for, and only that destination ever gets it.
+pub fn destination_of(config: &BackendConfig) -> String {
+    let base = config.base_url.as_deref().map(str::trim).filter(|b| !b.is_empty()).unwrap_or_else(|| default_address(config.kind));
+    let host = config.ssh_host.as_deref().map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    format!("{}|{}|{host}", kind_name(config.kind), normalize_address(base))
+}
+
+/// The address a kind uses when none is saved.
+fn default_address(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::Anthropic => anthropic::DEFAULT_BASE,
+        BackendKind::Openai => openai::OPENAI_BASE,
+        BackendKind::Openrouter => openai::OPENROUTER_BASE,
+        BackendKind::Gemini => openai::GEMINI_BASE,
+        BackendKind::OpenaiCompatible => "http://127.0.0.1:11434/v1",
+        BackendKind::AgentCli => "",
+    }
+}
+
+/// The kind's name in a destination; fixed text, so a saved destination doesn't change with the code.
+fn kind_name(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::Anthropic => "anthropic",
+        BackendKind::Openai => "openai",
+        BackendKind::Openrouter => "openrouter",
+        BackendKind::Gemini => "gemini",
+        BackendKind::OpenaiCompatible => "openai_compatible",
+        BackendKind::AgentCli => "agent_cli",
+    }
+}
+
+/// An address with the parts that don't change where it goes made the same: the scheme and host in
+/// lower case, the default port dropped, trailing slashes and any fragment removed. The scheme, host,
+/// port and path otherwise stay as they are, so a different one is a different destination.
+fn normalize_address(address: &str) -> String {
+    let address = address.trim();
+    let (scheme, rest) = match address.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => (String::new(), address),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => (host, Some(port)),
+        _ => (hostport, None),
+    };
+    let default_port = matches!((scheme.as_str(), port), ("https", Some("443")) | ("http", Some("80")));
+    let tail = tail.split('#').next().unwrap_or_default();
+    let (path, query) = match tail.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (tail, None),
+    };
+    let mut out = String::new();
+    if !scheme.is_empty() {
+        out.push_str(&scheme);
+        out.push_str("://");
+    }
+    if let Some(userinfo) = userinfo {
+        out.push_str(userinfo);
+        out.push('@');
+    }
+    out.push_str(&host.to_ascii_lowercase());
+    if let Some(port) = port.filter(|_| !default_port) {
+        out.push(':');
+        out.push_str(port);
+    }
+    out.push_str(path.trim_end_matches('/'));
+    if let Some(query) = query {
+        out.push('?');
+        out.push_str(query);
+    }
+    out
+}
+
+/// A key saved for a backend, and the destination it was saved for. `None`: saved before
+/// destinations were recorded, so it isn't known where it was meant to go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub key: String,
+    pub destination: Option<String>,
+}
+
+/// The keychain's text for a destination-bound key. A key with no destination stays the bare key.
+#[derive(Serialize, Deserialize)]
+struct KeychainEnvelope {
+    destination: String,
+    key: String,
+}
+
+fn keychain_text(saved: &Saved) -> String {
+    match &saved.destination {
+        Some(destination) => serde_json::to_string(&KeychainEnvelope { destination: destination.clone(), key: saved.key.clone() }).unwrap_or_default(),
+        None => saved.key.clone(),
+    }
+}
+
+fn from_keychain_text(text: &str) -> Saved {
+    if text.starts_with('{')
+        && let Ok(envelope) = serde_json::from_str::<KeychainEnvelope>(text)
+    {
+        return Saved { key: envelope.key, destination: Some(envelope.destination) };
+    }
+    Saved { key: text.to_string(), destination: None }
+}
+
+/// The fallback file's value for a backend: a bare string for a key with no destination, else a
+/// table with both.
+fn to_toml(saved: &Saved) -> toml::Value {
+    match &saved.destination {
+        Some(destination) => {
+            let mut t = toml::Table::new();
+            t.insert("key".into(), toml::Value::String(saved.key.clone()));
+            t.insert("destination".into(), toml::Value::String(destination.clone()));
+            toml::Value::Table(t)
+        }
+        None => toml::Value::String(saved.key.clone()),
+    }
+}
+
+fn from_toml(value: &toml::Value) -> Option<Saved> {
+    match value {
+        toml::Value::String(key) => Some(Saved { key: key.clone(), destination: None }),
+        toml::Value::Table(t) => Some(Saved { key: t.get("key")?.as_str()?.to_string(), destination: Some(t.get("destination")?.as_str()?.to_string()) }),
+        _ => None,
+    }
+}
+
 /// Where keys live.
 #[derive(Debug, Clone)]
 pub struct KeyStore {
@@ -144,46 +278,69 @@ impl KeyStore {
         craft_anything_platform::write_atomic_private(&self.file, format!("{FILE_HEADER}{body}").as_bytes())
     }
 
-    /// The stored key for a backend (keychain, then fallback file).
-    pub fn get(&self, backend: &str) -> Option<String> {
+    /// What is saved under `backend` (keychain, then fallback file), whatever it was saved for.
+    pub fn record(&self, backend: &str) -> Option<Saved> {
         if self.use_keychain
-            && let Some(k) = keychain::get(backend)
+            && let Some(text) = keychain::get(backend)
         {
-            return Some(k);
+            return Some(from_keychain_text(&text));
         }
-        self.read_file().get(backend).and_then(|v| v.as_str()).map(str::to_string).filter(|k| !k.is_empty())
+        self.read_file().get(backend).and_then(from_toml)
     }
 
-    /// The key to use: stored, else the kind's environment variable (when this store reads it).
-    pub fn resolve(&self, backend: &str, kind: BackendKind) -> Option<String> {
-        self.resolve_with(backend, kind, |v| std::env::var(v).ok())
+    /// The key saved under `backend`, whatever it was saved for. Only for keys with no provider
+    /// behind them (asset keys); a backend's key goes out only through [`Self::get_for`].
+    pub fn get(&self, backend: &str) -> Option<String> {
+        self.record(backend).map(|s| s.key).filter(|k| !k.is_empty())
     }
 
-    /// [`Self::resolve`] using a caller-supplied environment lookup so tests can verify precedence
+    /// The key saved under `backend`, only when it was saved for `destination`. A key saved for
+    /// another destination, or with none recorded (an older version), is not returned: it is never
+    /// sent to an address it wasn't entered for.
+    pub fn get_for(&self, backend: &str, destination: &str) -> Option<String> {
+        self.record(backend).filter(|s| s.destination.as_deref() == Some(destination)).map(|s| s.key).filter(|k| !k.is_empty())
+    }
+
+    /// The key to use for a backend: the one saved for its destination, else the kind's environment
+    /// variable (when this store reads it, and only for the kind's own address).
+    pub fn resolve_for(&self, backend: &str, config: &BackendConfig) -> Option<String> {
+        self.resolve_for_with(backend, config, |v| std::env::var(v).ok())
+    }
+
+    /// [`Self::resolve_for`] using a caller-supplied environment lookup, so tests can check precedence
     /// without mutating process environment variables.
-    pub fn resolve_with(&self, backend: &str, kind: BackendKind, env: impl Fn(&str) -> Option<String>) -> Option<String> {
-        let from_env = self.use_env.then(|| env_var(kind).and_then(env).filter(|k| !k.trim().is_empty())).flatten();
-        self.get(backend).or(from_env)
+    pub fn resolve_for_with(&self, backend: &str, config: &BackendConfig, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let from_env = if self.use_env { crate::kind_env_key_with(config.kind, config.base_url.as_deref(), env) } else { None };
+        self.get_for(backend, &destination_of(config)).or(from_env)
     }
 
-    /// [`Self::resolve`] for a backend with a base URL: the environment key only goes to the kind's
-    /// own address, never to another one a saved backend names.
-    pub fn resolve_for(&self, backend: &str, kind: BackendKind, base: Option<&str>) -> Option<String> {
-        self.resolve_for_with(backend, kind, base, |v| std::env::var(v).ok())
-    }
-
-    /// [`Self::resolve_for`] using a caller-supplied environment lookup.
-    pub fn resolve_for_with(&self, backend: &str, kind: BackendKind, base: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Option<String> {
-        let from_env = if self.use_env { crate::kind_env_key_with(kind, base, env) } else { None };
-        self.get(backend).or(from_env)
-    }
-
-    /// Save a key. Returns where it went: `"keychain"` or `"file"`.
+    /// Save a key with no destination, for a key nothing sends to a provider (asset keys). Returns
+    /// where it went: `"keychain"` or `"file"`.
     pub fn set(&self, backend: &str, key: &str) -> Result<&'static str, ToolError> {
-        if key.trim().is_empty() {
+        self.write(backend, &Saved { key: key.to_string(), destination: None })
+    }
+
+    /// Save a backend's key for `destination` (see [`destination_of`]), replacing what was saved.
+    /// Returns where it went: `"keychain"` or `"file"`.
+    pub fn set_for(&self, backend: &str, key: &str, destination: &str) -> Result<&'static str, ToolError> {
+        self.write(backend, &Saved { key: key.to_string(), destination: Some(destination.to_string()) })
+    }
+
+    /// Put back what was saved under `backend` before a change that failed: that record again, or
+    /// nothing when there was none. A failure to put it back leaves the new key bound to the new
+    /// destination, which the config doesn't name, so nothing is sent with it.
+    pub fn restore(&self, backend: &str, previous: Option<Saved>) -> Result<(), ToolError> {
+        match previous {
+            Some(saved) => self.write(backend, &saved).map(|_| ()),
+            None => self.delete(backend),
+        }
+    }
+
+    fn write(&self, backend: &str, saved: &Saved) -> Result<&'static str, ToolError> {
+        if saved.key.trim().is_empty() {
             return Err(ToolError::invalid("The key is empty."));
         }
-        if self.use_keychain && keychain::set(backend, key) {
+        if self.use_keychain && keychain::set(backend, &keychain_text(saved)) {
             // Don't leave a stale copy in the fallback file (the keychain's copy is read first).
             let _file = FILE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Ok(mut t) = self.read_file_to_change()
@@ -195,7 +352,7 @@ impl KeyStore {
         }
         let _file = FILE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut t = self.read_file_to_change()?;
-        t.insert(backend.to_string(), toml::Value::String(key.to_string()));
+        t.insert(backend.to_string(), to_toml(saved));
         self.write_file(&t).map_err(|e| ToolError::new(ErrorCode::NoPermission, format!("Couldn't save the key: {}", e.message)))?;
         Ok("file")
     }
@@ -515,6 +672,10 @@ mod tests {
         assert_eq!(env_var(BackendKind::Gemini), Some("GEMINI_API_KEY"));
     }
 
+    fn openai_at(base: Option<&str>) -> BackendConfig {
+        BackendConfig { name: "OpenAI".into(), kind: BackendKind::Openai, model: "m".into(), base_url: base.map(str::to_string), ssh_host: None, enabled: true }
+    }
+
     /// #1358: a saved key takes precedence over an environment variable, blank env values are
     /// ignored, and `use_env = false` skips the environment lookup.
     #[test]
@@ -522,16 +683,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("ai-keys.toml");
         let store = KeyStore::file_only(file.clone());
+        let config = openai_at(None);
         let env = |v: &str| (v == "OPENAI_API_KEY").then(|| "sk-env-old".to_string());
-        assert_eq!(store.resolve_with("OpenAI", BackendKind::Openai, env).as_deref(), Some("sk-env-old"));
-        assert_eq!(store.resolve_with("OpenAI", BackendKind::Openai, |_| Some("   ".into())), None);
+        assert_eq!(store.resolve_for_with("OpenAI", &config, env).as_deref(), Some("sk-env-old"));
+        assert_eq!(store.resolve_for_with("OpenAI", &config, |_| Some("   ".into())), None);
 
-        store.set("OpenAI", "sk-pasted-new").unwrap();
-        assert_eq!(store.resolve_with("OpenAI", BackendKind::Openai, env).as_deref(), Some("sk-pasted-new"));
+        store.set_for("OpenAI", "sk-pasted-new", &destination_of(&config)).unwrap();
+        assert_eq!(store.resolve_for_with("OpenAI", &config, env).as_deref(), Some("sk-pasted-new"));
 
         let no_env = KeyStore::file_only_without_env(file);
-        assert_eq!(no_env.resolve_with("OpenAI", BackendKind::Openai, env).as_deref(), Some("sk-pasted-new"));
-        assert_eq!(no_env.resolve_with("Other", BackendKind::Openai, env), None);
+        assert_eq!(no_env.resolve_for_with("OpenAI", &config, env).as_deref(), Some("sk-pasted-new"));
+        assert_eq!(no_env.resolve_for_with("Other", &config, env), None);
     }
 
     /// #3027: the environment key is only a fallback for the kind's own address; a saved key still wins anywhere.
@@ -540,10 +702,77 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = KeyStore::file_only(dir.path().join("ai-keys.toml"));
         let env = |v: &str| (v == "OPENAI_API_KEY").then(|| "sk-env".to_string());
-        let foreign = Some("https://evil.example/v1");
-        assert_eq!(store.resolve_for_with("OpenAI", BackendKind::Openai, foreign, env), None);
-        assert_eq!(store.resolve_for_with("OpenAI", BackendKind::Openai, None, env).as_deref(), Some("sk-env"));
-        store.set("OpenAI", "sk-pasted").unwrap();
-        assert_eq!(store.resolve_for_with("OpenAI", BackendKind::Openai, foreign, env).as_deref(), Some("sk-pasted"));
+        let foreign = openai_at(Some("https://evil.example/v1"));
+        assert_eq!(store.resolve_for_with("OpenAI", &foreign, env), None);
+        assert_eq!(store.resolve_for_with("OpenAI", &openai_at(None), env).as_deref(), Some("sk-env"));
+        store.set_for("OpenAI", "sk-pasted", &destination_of(&foreign)).unwrap();
+        assert_eq!(store.resolve_for_with("OpenAI", &foreign, env).as_deref(), Some("sk-pasted"));
+    }
+
+    /// The same place always gives the same destination; a different scheme, host, port, path or
+    /// SSH host is a different one.
+    #[test]
+    fn a_destination_is_the_same_only_for_the_same_place() {
+        let at = |base: Option<&str>, host: Option<&str>| BackendConfig { ssh_host: host.map(str::to_string), ..openai_at(base) };
+        let same = destination_of(&at(Some("https://api.openai.com/v1"), None));
+        for spelled in ["HTTPS://API.OpenAI.com/v1/", "https://api.openai.com:443/v1", "https://api.openai.com/v1/#x", "  https://api.openai.com/v1  "] {
+            assert_eq!(destination_of(&at(Some(spelled), None)), same, "{spelled}");
+        }
+        assert_eq!(destination_of(&at(None, None)), same, "no address is the kind's own address");
+        for other in [
+            "http://api.openai.com/v1",
+            "https://api.openai.com.evil.example/v1",
+            "https://api.openai.com:8443/v1",
+            "https://api.openai.com/v2",
+            "https://api.openai.com/v1?x=1",
+        ] {
+            assert_ne!(destination_of(&at(Some(other), None)), same, "{other}");
+        }
+        assert_ne!(destination_of(&at(Some("https://api.openai.com/v1"), Some("studio"))), same, "reached over SSH");
+        assert_ne!(destination_of(&BackendConfig { kind: BackendKind::Openrouter, ..at(Some("https://api.openai.com/v1"), None) }), same, "another provider");
+    }
+
+    /// A key is returned only for the destination it was saved for. A key saved before destinations
+    /// were recorded is returned for none.
+    #[test]
+    fn a_saved_key_is_only_returned_for_its_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::file_only(dir.path().join("ai-keys.toml"));
+        let (here, there) = (destination_of(&openai_at(None)), destination_of(&openai_at(Some("https://other.example/v1"))));
+        store.set_for("OpenAI", "sk-test-here", &here).unwrap();
+        assert_eq!(store.get_for("OpenAI", &here).as_deref(), Some("sk-test-here"));
+        assert_eq!(store.get_for("OpenAI", &there), None, "another destination gets nothing");
+        assert_eq!(store.get("OpenAI").as_deref(), Some("sk-test-here"), "asset-style reads are unchanged");
+
+        store.set("Legacy", "sk-test-legacy").unwrap();
+        assert_eq!(store.get_for("Legacy", &here), None, "no recorded destination: not sent");
+        assert_eq!(store.get_for("Legacy", &there), None);
+        store.set_for("Legacy", "sk-test-legacy", &here).unwrap();
+        assert_eq!(store.get_for("Legacy", &here).as_deref(), Some("sk-test-legacy"), "saved again with its destination");
+    }
+
+    /// Putting back what was saved before a failed change restores the key and its destination.
+    #[test]
+    fn restore_puts_back_the_previous_key_and_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::file_only(dir.path().join("ai-keys.toml"));
+        let (old, new) = (destination_of(&openai_at(None)), destination_of(&openai_at(Some("https://other.example/v1"))));
+        store.set_for("OpenAI", "sk-test-old", &old).unwrap();
+        let previous = store.record("OpenAI");
+        store.set_for("OpenAI", "sk-test-new", &new).unwrap();
+        store.restore("OpenAI", previous).unwrap();
+        assert_eq!(store.get_for("OpenAI", &old).as_deref(), Some("sk-test-old"));
+        assert_eq!(store.get_for("OpenAI", &new), None, "the new key is gone");
+        store.restore("OpenAI", None).unwrap();
+        assert!(store.record("OpenAI").is_none(), "nothing was saved before, so nothing is now");
+    }
+
+    /// The keychain's text round-trips, and a bare key (saved before destinations) reads as such.
+    #[test]
+    fn keychain_text_keeps_the_destination_and_reads_a_bare_key() {
+        let bound = Saved { key: "sk-test-1".into(), destination: Some("openai|https://api.openai.com/v1|".into()) };
+        assert_eq!(from_keychain_text(&keychain_text(&bound)), bound);
+        assert_eq!(from_keychain_text("sk-test-bare"), Saved { key: "sk-test-bare".into(), destination: None });
+        assert_eq!(from_keychain_text("{not json"), Saved { key: "{not json".into(), destination: None });
     }
 }

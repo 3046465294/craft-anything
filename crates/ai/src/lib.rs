@@ -931,12 +931,30 @@ impl AiHub {
         cancel.check()?;
         let mut cfg = self.config_to_change()?;
         cancel.check()?;
-        if let Some(k) = key.filter(|k| !k.trim().is_empty()) {
-            self.keys.set(&entry.config.name, k.trim())?;
-        }
+        // The key is saved for this backend's destination, and what it replaces is kept so a failed
+        // config save puts it back: the config and the key then still agree.
+        let name = entry.config.name.clone();
+        let destination = keys::destination_of(&entry.config);
+        let replaced = match key.filter(|k| !k.trim().is_empty()) {
+            Some(k) => {
+                let previous = self.keys.record(&name);
+                self.keys.set_for(&name, k.trim(), &destination)?;
+                Some(previous)
+            }
+            None => None,
+        };
         cfg.upsert(entry);
         give_session_id(&mut cfg);
-        self.save_config(&cfg)
+        if let Err(e) = self.save_config(&cfg) {
+            if let Some(previous) = replaced
+                && let Err(restore) = self.keys.restore(&name, previous)
+            {
+                // The new key stays bound to its destination, which the config doesn't name: nothing is sent with it.
+                log::warn!("couldn't put back the earlier key for {name}: {}", restore.message);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Makes this installation's OpenCode Go session id and saves it, when a Go backend is set up
@@ -1250,13 +1268,11 @@ impl AiHub {
             if b.config.kind == BackendKind::OpenaiCompatible {
                 // A local server holds no key; a hosted one is only ready once its key is somewhere.
                 if openai::is_opencode_go(base) || providers::of_base(base).is_some() {
-                    return self.keys.resolve_for(name, b.config.kind, Some(base)).is_some()
-                        || go_env_key(base).is_some()
-                        || providers::env_key(base).is_some();
+                    return self.keys.resolve_for(name, &b.config).is_some() || go_env_key(base).is_some() || providers::env_key(base).is_some();
                 }
                 return true;
             }
-            !b.config.kind.needs_key() || self.keys.resolve_for(name, b.config.kind, b.config.base_url.as_deref()).is_some()
+            !b.config.kind.needs_key() || self.keys.resolve_for(name, &b.config).is_some()
         })
     }
 
@@ -1267,7 +1283,7 @@ impl AiHub {
             .backends
             .iter()
             .filter(|b| b.config.kind != BackendKind::AgentCli)
-            .map(|b| (b.config.name.clone(), self.keys.get(&b.config.name).is_some()))
+            .map(|b| (b.config.name.clone(), self.keys.get_for(&b.config.name, &keys::destination_of(&b.config)).is_some()))
             .collect()
     }
 
@@ -1276,7 +1292,8 @@ impl AiHub {
         if self.entry(name)?.config.kind == BackendKind::AgentCli {
             return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no saved key to report here."));
         }
-        Ok(self.keys.get(name).is_some())
+        let destination = keys::destination_of(&self.entry(name)?.config);
+        Ok(self.keys.get_for(name, &destination).is_some())
     }
 
     /// Replace the key saved for an API backend (#1358). The backend and its options stay as they
@@ -1284,18 +1301,20 @@ impl AiHub {
     pub fn set_backend_key(&self, name: &str, key: &str) -> Result<(), ToolError> {
         let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         edit.label("Backend key or removal");
-        if self.entry(name)?.config.kind == BackendKind::AgentCli {
+        let entry = self.entry(name)?;
+        if entry.config.kind == BackendKind::AgentCli {
             return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no key to save for it here."));
         }
         let key = key.trim();
         if key.is_empty() {
             return Err(ToolError::invalid("The key is empty."));
         }
-        self.keys.set(name, key)?;
+        let destination = keys::destination_of(&entry.config);
+        self.keys.set_for(name, key, &destination)?;
         // A keychain that refused the write can leave the fallback file holding the new key while
         // the keychain still wins with the old one. Reading back makes that a loud failure; trying
         // again after unlocking the keychain is safe.
-        if self.keys.get(name).as_deref() != Some(key) {
+        if self.keys.get_for(name, &destination).as_deref() != Some(key) {
             return Err(ToolError::new(ErrorCode::NoPermission, format!("The new key for {name} wasn't used: the system keychain still has an older one."))
                 .with_remediation("Unlock the keychain, or delete this AI's entry in your keychain app, then save the key again."));
         }
@@ -1350,11 +1369,10 @@ impl AiHub {
     /// a saved AI's name with another address would send that key there.
     fn key_for(&self, e: &BackendEntry, explicit: Option<String>, stored: bool) -> Result<String, ToolError> {
         let base = e.config.base_url.as_deref().unwrap_or("");
-        let own_base = e.config.base_url.as_deref();
         explicit
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
-            .or_else(|| if stored { self.keys.resolve_for(&e.config.name, e.config.kind, own_base) } else { kind_env_key(e.config.kind, own_base) })
+            .or_else(|| if stored { self.keys.resolve_for(&e.config.name, &e.config) } else { kind_env_key(e.config.kind, e.config.base_url.as_deref()) })
             .or_else(|| go_env_key(base).or_else(|| providers::env_key(base)))
             .ok_or_else(|| {
                 let var = if openai::is_opencode_go(base) {
@@ -1421,7 +1439,7 @@ impl AiHub {
                 let key = explicit
                     .map(|k| k.trim().to_string())
                     .filter(|k| !k.is_empty())
-                    .or_else(|| stored.then(|| self.keys.get(&c.name)).flatten())
+                    .or_else(|| stored.then(|| self.keys.get_for(&c.name, &keys::destination_of(c))).flatten())
                     .or_else(|| go_env_key(base).or_else(|| providers::env_key(base)));
                 let mut o = compatible_client(&c.name, base, key, &c.model, &self.session_id());
                 o.react = e.options.react_fallback.unwrap_or(false);
@@ -1582,7 +1600,7 @@ impl AiHub {
                     return Err(ToolError::unavailable("Listing models on a remote server isn't supported yet.").with_remediation("Type the model name."));
                 }
                 let b = base.unwrap_or("http://127.0.0.1:11434/v1");
-                let key = self.keys.get(&e.config.name).or_else(|| go_env_key(b).or_else(|| providers::env_key(b)));
+                let key = self.keys.get_for(&e.config.name, &keys::destination_of(&e.config)).or_else(|| go_env_key(b).or_else(|| providers::env_key(b)));
                 if openai::is_opencode_go(b) {
                     // The chat base ends in /openai/v1; the model list answers at /v1 instead.
                     return compatible_client(&e.config.name, &opencode_go_models_base(b), key, "", "").named(name).list_models(t);
@@ -1758,7 +1776,7 @@ impl AiHub {
         let (tx, rx) = std::sync::mpsc::channel();
         for (i, e) in entries.iter().enumerate() {
             let e = e.clone();
-            let key = self.keys.resolve_for(&e.config.name, e.config.kind, e.config.base_url.as_deref());
+            let key = self.keys.resolve_for(&e.config.name, &e.config);
             let tx = tx.clone();
             let _ = std::thread::Builder::new().name("ai-reach".into()).spawn(move || {
                 let _ = tx.send((i, reach(&e, key)));

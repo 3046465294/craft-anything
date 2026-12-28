@@ -298,7 +298,7 @@ fn limits(app: &mut CraftApp, ui: &mut Ui) {
                         limit_note(
                             ui,
                             crate::i18n::trf(
-                                "{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.",
+                                "{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit. When it can't be told whether it uses a key, a build asks first whether to go on without the limit.",
                                 &[("builder", &c.name)],
                             ),
                         );
