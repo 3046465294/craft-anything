@@ -1164,6 +1164,91 @@ fn main() {
     estimate_scenes(&out, w, h, scale, &want);
     outline_scenes(&out, w, h, scale, &want);
     needs_you_scenes(&out, w, h, scale, &want);
+    open_questions_scenes(&out, w, h, scale, &want);
+}
+
+/// The builder's open questions, opened, under a short message and a long one: seven of them, one
+/// that wraps; the end of that list, with "Show 2 more"; the end of twelve, all shown; and the first
+/// again in the smallest window, at 200%, and in Advanced mode.
+fn open_questions_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn Fn(&str) -> bool) {
+    use craft_anything_ui_egui::state::{FeedItem, UserItem};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+    const QUESTIONS: [&str; 12] = [
+        "Should the original's logo and artwork be reused, or replaced with placeholders?",
+        "Which sign-in methods should work in the first version?",
+        "The original keeps a draft of every form when the window closes, and asks about it at the next start. Should the rebuilt app do the same, ask only for forms longer than one page, or never keep a draft?",
+        "Is a phone layout needed now?",
+        "Where should exported files go?",
+        "Should old saved files open in the new app?",
+        "Which languages come first?",
+        "Should it check for updates by itself?",
+        "Is a printed report needed?",
+        "How long should the history be kept?",
+        "Should it start with the computer?",
+        "Who may see the shared folder?",
+    ];
+    for (name, width, height, zoom, mode, count) in [
+        ("zz-open-questions", w, h, 1.0, Mode::Beginner, 7),
+        ("zz-open-questions-more", w, h, 1.0, Mode::Beginner, 7),
+        ("zz-open-questions-all", w, h, 1.0, Mode::Beginner, 12),
+        ("zz-open-questions-smallest", 760.0, 520.0, 1.0, Mode::Beginner, 7),
+        ("zz-open-questions-200", w, h, 2.0, Mode::Beginner, 12),
+        ("zz-open-questions-smallest-200", 760.0, 520.0, 2.0, Mode::Beginner, 12),
+        ("zz-open-questions-advanced", w, h, 1.0, Mode::Experienced, 7),
+    ] {
+        if !want(name) {
+            continue;
+        }
+        render_then(
+            out,
+            name,
+            width,
+            height,
+            scale,
+            move || {
+                let mut a = demo::app(demo::engine(mode, true));
+                demo::fill_project(&mut a);
+                let said = |text: &str| FeedItem::User(UserItem::Text(text.into()));
+                a.state.feed = vec![
+                    said("Make the list of customers open faster, keep the filters where they are, and show how many match while the rest of the page is still loading."),
+                    FeedItem::Agent { text: "The list now loads in pages, and the filters stay in place.".into(), streaming: false },
+                    said("Try again"),
+                    FeedItem::Agent { text: "The count shows as soon as the filters are chosen.".into(), streaming: false },
+                ]
+                .into();
+                a.facts.open_questions = QUESTIONS[..count].iter().map(ToString::to_string).collect();
+                a
+            },
+            move |h| {
+                let settle = |h: &mut egui_kittest::Harness<'static, CraftApp>| {
+                    for _ in 0..24 {
+                        h.step();
+                    }
+                };
+                h.ctx.set_zoom_factor(zoom);
+                settle(h);
+                let press = |h: &mut egui_kittest::Harness<'static, CraftApp>, words: &str| {
+                    if let Some(line) = h.query_by(|n| n.role() == Role::DisclosureTriangle && n.label().is_some_and(|l| l.contains(words))) {
+                        line.focus();
+                        h.step();
+                        h.key_press(egui::Key::Enter);
+                    }
+                    settle(h);
+                };
+                press(h, "open questions");
+                if name.ends_with("-all") {
+                    press(h, "Show 7 more");
+                }
+                if name.ends_with("-all") || name.ends_with("-more") {
+                    if let Some(note) = h.query_by_label_contains("write into your message") {
+                        note.scroll_to_me();
+                    }
+                    settle(h);
+                }
+            },
+        );
+    }
 }
 
 /// "Needs you" holding each kind of approval in place of the demo's command: a file written
