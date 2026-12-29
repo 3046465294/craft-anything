@@ -8243,6 +8243,88 @@ fn jump_to_latest_covers_no_message_in_the_smallest_window_at_200_percent() {
     assert!(h.query_by_label("Jump to latest").is_none(), "used from the keyboard, it went to the end");
 }
 
+/// The prompt box is whole in the smallest window, its row with Send in it, at every zoom and
+/// whatever is in it or over it: the conversation gives up its height first.
+#[test]
+fn the_prompt_box_is_whole_in_the_smallest_window_at_every_zoom() {
+    use craft_anything_ui_egui::state::{FeedItem, PlanStatus, PlanStep, UserItem};
+    use egui::accesskit::Role;
+    const PICTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.craft-anything.png");
+    let long = "A draft of several lines.\n".repeat(12);
+    let picture = || vec![std::path::PathBuf::from(PICTURE)];
+    // The same picture under other names, and a video, which adds a line of words.
+    let many = || (0..5).map(|i| std::path::PathBuf::from(format!("shot-{i}.png"))).chain(picture()).chain(["clip.mp4".into()]).collect::<Vec<_>>();
+    for zoom in [2.0, 1.5, 1.0] {
+        for (state, draft, files, back, plan) in [
+            ("nothing in it", "", vec![], false, false),
+            ("scrolled back", "", vec![], true, false),
+            ("a long draft", long.as_str(), vec![], true, false),
+            ("a picture", "", picture(), true, false),
+            ("many files and a long draft", long.as_str(), many(), true, false),
+            ("a plan", "", vec![], true, true),
+            ("a plan, a picture and a long draft", long.as_str(), picture(), true, true),
+        ] {
+            let mut h = readable_feed(Mode::Beginner, egui::vec2(760.0, 520.0), move |a| {
+                nothing_waiting(a);
+                a.state.feed = (0..20).map(|i| FeedItem::User(UserItem::Text(format!("Request {i}, with words that go on to a second line.")))).collect();
+                if plan {
+                    let steps = (1..=9).map(|n| PlanStep { text: format!("Step {n}"), doing: String::new(), status: PlanStatus::Todo }).collect();
+                    a.state.feed.push(FeedItem::Plan(steps));
+                }
+            });
+            h.ctx.set_zoom_factor(zoom);
+            h.run_steps(8);
+            h.state_mut().state.project_input = draft.into();
+            h.state_mut().state.project_attachments = files.clone();
+            h.run_steps(8);
+            if files.iter().any(|f| f.to_str() == Some(PICTURE)) {
+                // Read in the background, its name shows as a chip until its tile does.
+                let started = Instant::now();
+                while h.query_by_role_and_label(Role::Image, "ai.storyteller.craft-anything.png").is_none() {
+                    assert!(started.elapsed() < Duration::from_secs(20), "the picture's tile shows, {state} at {zoom}x");
+                    std::thread::sleep(Duration::from_millis(10));
+                    h.run_steps(1);
+                }
+                h.run_steps(8);
+            }
+            if back {
+                let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+                h.event(egui::Event::PointerMoved(feed.center()));
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 600.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run_steps(12);
+            }
+            let window = h.ctx.content_rect();
+            let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("project-composer-clip"))).expect("the prompt box was drawn");
+            let content = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("project-composer-content"))).expect("and measured");
+            assert!(window.contains_rect(clip) && content <= clip.height() + 0.5, "{state} at {zoom}x: {content} high in {clip:?}, in {window:?}");
+            let send = h.get_by_label("Send (Enter)").rect();
+            assert!(clip.contains_rect(send), "{state} at {zoom}x: Send at {send:?} is outside {clip:?}");
+            if !files.is_empty() {
+                // What is attached has a row of its own: the first of it, over the text.
+                let first = format!("Remove {}", files[0].file_name().unwrap().to_string_lossy());
+                let first = h.get_by_label(&first).rect();
+                assert!(clip.contains_rect(first) && first.bottom() <= send.top(), "{state} at {zoom}x: {first:?} shows in {clip:?}");
+                // A long draft is scrolled, so where its text starts isn't where it shows.
+                if draft.is_empty() {
+                    let text = h.get_by_role_and_label(Role::MultilineTextInput, "Ask for a change").rect();
+                    assert!(first.bottom() <= text.top(), "{state} at {zoom}x: {first:?} is clear of the text {text:?}");
+                }
+            }
+            let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+            assert!(feed.height() >= 20.0, "{state} at {zoom}x: a line of the conversation shows: {feed:?}");
+            if state == "scrolled back" {
+                h.get_by_label("Jump to latest");
+            }
+        }
+    }
+}
+
 // ---- The panes: folded and resized from their edges (R2.14) -----------------------------------
 
 use craft_anything_ui_egui::panes::{self, Pane};

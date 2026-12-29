@@ -2037,3 +2037,15 @@ other process's work done just before the lock (`stars::before_lock`), not with 
 dialog in `home::modals`, not in its body, and left the keyboard nowhere. A save that closed its
 dialog did too, since the button it went back to was off while it saved. Give the keyboard back
 where every way of closing passes, and test each way, and a failed save.
+
+**An id kept in one file and given out by another.** Stars and saved selections hold the numbers of
+conversation items, and only `feed.json` knew which numbers were used. When it was damaged or
+deleted, the rebuilt conversation counted from 1 again, so an old star marked a new message. Whoever
+gives out an id starts after every id that any file still holds (`feed::last_marked`), and a test
+loses the file that counts, adds items and checks what each kept id names.
+
+**A height rule written for one state of the page.** The page made room for the prompt box only
+while something waited in "Needs you"; with nothing waiting, the conversation kept its least height
+and the smallest window at 200% cut the box off. Check a layout rule in every state of the page,
+the empty one first, and check that the last control is inside the window without scrolling to it:
+a test that calls `scroll_to_me` first can't see that it was cut off.

@@ -327,6 +327,92 @@ mod tests {
         assert_eq!(ids(&read(&ws.root).unwrap()), [n[3]], "the other one is kept for when the conversation reads again");
     }
 
+    /// What the saved conversation says under each star, and under each message of `selection`.
+    fn marked(ws: &Workspace, selection: u32) -> Vec<String> {
+        let feed = feed::load(ws);
+        let selected = super::super::selections::list(ws).unwrap().into_iter().find(|s| s.id == selection).unwrap().messages;
+        let named = ids(&list(ws).unwrap()).into_iter().chain(selected);
+        named.map(|n| format!("{:?}", feed.entries().find(|e| e.id.number() == Some(n)).unwrap().item)).collect()
+    }
+
+    /// However the conversation is lost, new messages never take the number of one that was starred
+    /// or saved in a selection, and a rebuilt conversation says the marks no longer show.
+    #[test]
+    fn marks_never_come_to_name_another_message_when_the_conversation_is_rebuilt() {
+        use crate::workspace::selections;
+        type Lose = fn(&Path, Vec<u8>);
+        let losses: [(&str, Lose); 5] = [
+            ("damaged", |path, _| std::fs::write(path, "{damaged").unwrap()),
+            ("cut short", |path, bytes| std::fs::write(path, &bytes[..bytes.len() / 2]).unwrap()),
+            ("deleted", |path, _| std::fs::remove_file(path).unwrap()),
+            ("claims a huge number", |path, _| {
+                std::fs::write(path, format!(r#"{{"next_id":{},"items":[{{"id": 99999999999999999999999}}"#, u64::MAX)).unwrap()
+            }),
+            // Its items read, but not how far the numbers went; the last message is gone.
+            ("shortened by hand", |path, bytes| {
+                let mut doc: Value = serde_json::from_slice(&bytes).unwrap();
+                doc.as_object_mut().unwrap().remove("next_id");
+                doc["items"].as_array_mut().unwrap().truncate(1);
+                std::fs::write(path, doc.to_string()).unwrap();
+            }),
+        ];
+        for (what, lose) in losses {
+            // Written by the run's save, and by a notice from outside it.
+            for appended in [false, true] {
+                let (_d, ws) = project();
+                let n = numbers(&ws);
+                add(&ws, n[1]).unwrap();
+                add(&ws, n[3]).unwrap();
+                let selection = selections::save(&ws, "Mine", &[n[1], n[3]], crate::workspace::follow_ups::AddedBy::Person).unwrap().id;
+                let before = marked(&ws, selection);
+                let path = ws.root.join(feed::FEED_FILE);
+                lose(&path, std::fs::read(&path).unwrap());
+                let rebuilt = what != "shortened by hand";
+                let mut feed = feed::load_for_write(&ws);
+                // Nothing is appended to a damaged file: a save rebuilds it first.
+                if !appended || (rebuilt && path.exists()) {
+                    feed.push(FeedItem::User(UserItem::Text("Another message".into())));
+                    feed::save(&ws.root, &mut feed).unwrap();
+                }
+                for i in 0..6 {
+                    if appended {
+                        feed::append(&ws, FeedItem::User(UserItem::Text(format!("New message {i}")))).unwrap();
+                    } else {
+                        feed.push(FeedItem::User(UserItem::Text(format!("New message {i}"))));
+                        feed::save(&ws.root, &mut feed).unwrap();
+                    }
+                }
+                let case = format!("{what}, appended: {appended}");
+                assert!(marked(&ws, selection).iter().all(|m| before.contains(m)), "{case}: {:?}", marked(&ws, selection));
+                let now = numbers(&ws);
+                assert!(now.len() > 6 && (!rebuilt || now.iter().all(|id| *id > n[3])), "{case}: {now:?}");
+                assert_eq!(remove(&ws, *now.last().unwrap()).unwrap_err().code, ErrorCode::NotFound, "{case}");
+                let told = feed::load(&ws).iter().any(|i| matches!(i, FeedItem::Error { remediation: Some(r), .. } if r.contains("starred")));
+                assert_eq!(told, rebuilt, "{case}: the conversation says the marks don't show");
+            }
+        }
+    }
+
+    /// With the stars themselves unreadable, by damage or a newer Craft Anything, the numbers they
+    /// hold aren't known: a rebuilt conversation still takes none of them, so they are right when
+    /// the file reads again.
+    #[test]
+    fn unreadable_stars_name_no_other_message_when_they_read_again() {
+        let (_d, ws) = project();
+        let n = numbers(&ws);
+        add(&ws, n[3]).unwrap();
+        let path = ws.root.join(STARS_FILE);
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, r#"{"version":2,"marks":{}}"#).unwrap();
+        std::fs::remove_file(ws.root.join(feed::FEED_FILE)).unwrap();
+        for i in 0..6 {
+            feed::append(&ws, FeedItem::User(UserItem::Text(format!("New message {i}")))).unwrap();
+        }
+        std::fs::write(&path, good).unwrap();
+        assert!(list(&ws).unwrap().is_empty());
+        assert!(feed::load(&ws).entries().all(|e| e.id.number().is_some_and(|id| id > n[3])));
+    }
+
     #[test]
     fn the_number_of_stars_is_limited() {
         let (_d, ws) = project();

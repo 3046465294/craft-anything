@@ -642,8 +642,10 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
                 }
                 // Where there's no height for it over the prompt box, as while a request waits.
                 if let Some(p) = &plan {
-                    ui.add_space(theme::space::XS);
-                    widgets::divider(ui);
+                    if !open_questions.is_empty() || queued.is_some() || !suggestions.is_empty() {
+                        ui.add_space(theme::space::XS);
+                        widgets::divider(ui);
+                    }
                     out.fold_plan = plan_line(ui, root, p, f32::INFINITY, &t);
                 }
                 bring_focus_into_view(ui);

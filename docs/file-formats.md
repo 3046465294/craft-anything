@@ -39,11 +39,19 @@ with a new id after the largest kept one, in file order, and a time that isn't s
 loads as unknown, so a damaged entry keeps its conversation. A writer that merges another
 writer's saved rows keeps their ids unless it already gave the same id to an item of its own.
 
+Stars and saved selections hold these ids, so new items are numbered after the largest id those
+files hold as well as after `next_id`. That matters when `feed.json` was damaged or deleted and
+the conversation is rebuilt, or when an older copy is put back: without it, a mark made on one
+message would come to name another. A conversation rebuilt from damaged bytes also goes on after
+the largest `next_id` or `id` still readable in them. When `stars.json` or `selections.json`
+can't be read either, a rebuilt conversation is numbered from the time in milliseconds, which no
+count reaches. A claimed id above 2^52 - 1 is ignored here, so one bad file can't use up the ids.
+
 A saved item's id is always a number. Rows that are only shown and not in the file have a text
 id named after what they show, the same on every read: `question:<request id>` (a question still
 waiting that the file doesn't have), `delivery:<request id>` (a reply whose delivery isn't
 confirmed), `request`, `check:<n>`, `reply` and `note` (the history rebuilt from the project
-before anything is saved), `damaged` and `unreadable` (notices about the file itself), and, in
+before anything is saved), `damaged`, `missing` and `unreadable` (notices about the file itself), and, in
 the desktop app only, `queued` and `start-refused`. A key already used gets `#2`, `#3`, and so
 on. Their `at_ms` is `null`. These ids take no number, so they never equal a saved id, and they
 are never written to `feed.json`: when a writer saves such a row (a waiting question, the
@@ -101,7 +109,8 @@ refused before files are written. The generated schema is
 ## Damaged project conversations
 
 `feed.json` reads accept regular files up to 64 MiB. Missing files use the project's manifest
-history. An unreadable, oversized or newer file stays untouched: the writer keeps that failed
+history, with a notice when the project has stars or saved selections, since a new project has none
+and their messages are gone; the damaged-file notice says that too. An unreadable, oversized or newer file stays untouched: the writer keeps that failed
 read and cannot save fallback history over it, even if the file becomes readable during a run.
 Reopening the project starts a new read.
 
