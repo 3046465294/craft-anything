@@ -189,7 +189,9 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
             if tight {
                 ui.spacing_mut().item_spacing.y = theme::space::XXS;
             }
-            if !attachments.is_empty() {
+            // What is attached, over the text.
+            let tile = if tight { TIGHT_TILE } else { TILE };
+            let mut attached = |ui: &mut Ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (i, p) in attachments.iter().enumerate() {
                         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -198,7 +200,7 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
                             // A picture: a square tile filled with its middle, the whole of it on
                             // hover, and the x in its corner.
                             Some(tex) => {
-                                let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(TILE), egui::Sense::hover());
+                                let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(tile), egui::Sense::hover());
                                 egui::Image::new((tex.id(), rect.size())).uv(middle(tex.size_vec2())).corner_radius(t.r_lg()).paint_at(ui, rect);
                                 ui.painter().rect_stroke(rect, t.r_lg(), egui::Stroke::new(1.0, t.card_border), egui::StrokeKind::Inside);
                                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
@@ -224,6 +226,14 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
                             // Not decoded yet, not readable, or a video: its name.
                             None => {
                                 let icon = if craft_anything_engine::workspace::is_video(p) { crate::icons::Meaning::Video.icon() } else { "paperclip" };
+                                // A frame doesn't go to the next row by itself: past the row's end it
+                                // widened the box, and pushed Send out of the window.
+                                let words = egui::WidgetText::from(RichText::new(&name).size(theme::SMALL));
+                                let words = words.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+                                let chip = words.size().x + theme::icon::SM + theme::ControlSize::Small.height() + 10.0 + ui.spacing().item_spacing.x * 2.0;
+                                if i > 0 && ui.available_size_before_wrap().x < chip {
+                                    ui.end_row();
+                                }
                                 egui::Frame::new()
                                     .fill(t.raised)
                                     .stroke(egui::Stroke::new(1.0, t.card_border))
@@ -246,7 +256,22 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
                 if attachments.iter().any(|p| craft_anything_engine::workspace::is_video(p)) {
                     ui.label(RichText::new(tr("The builder gets videos as files, not as pictures of their frames.")).size(theme::CAPTION).color(t.text_dim));
                 }
-                ui.add_space(theme::space::SM);
+            };
+            if !attachments.is_empty() {
+                if tight {
+                    // One row of them; the rest is reached by scrolling.
+                    ui.scope(|ui| {
+                        let thumb = &mut ui.spacing_mut().scroll.handle_min_length;
+                        *thumb = thumb.min(TIGHT_TILE / 2.0);
+                        let area = egui::ScrollArea::vertical().named(tr("Attached files")).id_salt(id.with("attached")).auto_shrink([false, true]);
+                        // Its whole height even in a composer that was lower on the frame before.
+                        area.min_scrolled_height(TIGHT_TILE).max_height(TIGHT_TILE).show(ui, attached);
+                    });
+                    ui.add_space(theme::space::XXS);
+                } else {
+                    attached(ui);
+                    ui.add_space(theme::space::SM);
+                }
             }
             let font = egui::FontId::proportional(b.font_size);
             let line = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().extra_text_line_spacing;
@@ -436,6 +461,8 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
 
 /// An attachment's tile (points, square), and the box its whole picture fits in on hover.
 const TILE: f32 = 96.0;
+/// The same where every point counts ([`ViewportHeight::Tight`]): room for the x in its corner.
+const TIGHT_TILE: f32 = 48.0;
 const PREVIEW_HOVER: egui::Vec2 = egui::vec2(360.0, 360.0);
 
 /// The middle square of a picture of `size`, as texture coordinates: a tile is filled, not stretched.

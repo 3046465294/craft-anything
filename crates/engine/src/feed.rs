@@ -3,7 +3,7 @@
 //! appends to it as it goes (`ai::rebuild::feed`), and every client reads the same file.
 
 use crate::inbox::{Inbox, Request, SubmissionStatus};
-use crate::workspace::{CheckResult, Status, Step, Workspace};
+use crate::workspace::{CheckResult, Status, Step, Workspace, selections, stars};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -175,6 +175,11 @@ impl Serialize for FeedId {
 /// The largest id or time kept: the largest whole number every JSON reader holds exactly, so a
 /// client reading `feed.json` or a tool's output never sees two ids merge.
 const MAX_NUMBER: u64 = (1 << 53) - 1;
+
+/// The largest number a star, a selection or a damaged file can keep from being given out. A file
+/// that claims a larger one is ignored: counting never gets there, and following it would use up
+/// the numbers (`Feed::new_id` then counts from 1 again).
+const MAX_HELD: u64 = MAX_NUMBER / 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Meta {
@@ -427,6 +432,13 @@ impl Feed {
         self.next = self.next.max(other.next);
     }
 
+    /// Never give out `number`, which something outside this feed holds, or one before it.
+    fn reserve(&mut self, number: u64) {
+        if number <= MAX_HELD {
+            self.next = self.next.max(number + 1);
+        }
+    }
+
     /// Give each row that was only shown the next number, in order, as it is about to be saved.
     /// A writer that will save its copy (a run) does this when it opens it, so the items it adds
     /// after them, and the copies shown from it, have the numbers they are saved with.
@@ -621,6 +633,9 @@ impl DerefMut for LoadedFeed {
 
 const MAX_FEED_BYTES: u64 = 64 * 1024 * 1024;
 const DAMAGED_NOTICE: &str = "This project's saved conversation is damaged. Showing the history kept in the project.";
+const MISSING_NOTICE: &str = "This project's saved conversation is missing. Showing the history kept in the project.";
+/// Added to either notice when the project has stars or saved selections.
+const MARKS_LEFT_OUT: &str = "Messages in it that you starred or saved in a selection no longer show there.";
 const BACKUP_DIR: &str = "feed-recovery";
 static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -658,6 +673,28 @@ fn decode(bytes: &[u8]) -> Result<Option<Feed>, ToolError> {
     }
     let next_id = value.get("next_id").and_then(Value::as_u64);
     Ok(serde_json::from_value::<Vec<SavedEntry>>(value["items"].take()).ok().map(|saved| Feed::from_saved(saved, next_id)))
+}
+
+/// The largest item number the project's stars and saved selections hold; `None` when they hold
+/// none. In place of a file that can't be read, one from a newer Craft Anything among them, it is
+/// the time now in milliseconds when the conversation is `rebuilt`, a number no count reaches.
+fn last_marked(root: &Path, rebuilt: bool) -> Option<u64> {
+    let stars = stars::read(root).map(|stars| stars.iter().map(|s| s.id).max());
+    let selected = selections::read(root).map(|all| all.iter().flat_map(|s| &s.messages).copied().max());
+    [stars, selected].into_iter().filter_map(|last| last.unwrap_or_else(|_| rebuilt.then(crate::inbox::now_ms))).max()
+}
+
+/// The largest item number damaged bytes still say was given out, by their `next_id` or an `id`. A
+/// quote inside a message is escaped, so its words are never taken for either.
+fn last_claimed(bytes: &[u8]) -> Option<u64> {
+    let largest = |key: &[u8]| {
+        let numbers = bytes.windows(key.len()).enumerate().filter(|(_, found)| *found == key).filter_map(|(at, _)| {
+            let digits: Vec<u8> = bytes[at + key.len()..].trim_ascii_start().iter().copied().take(20).take_while(u8::is_ascii_digit).collect();
+            std::str::from_utf8(&digits).ok()?.parse::<u64>().ok()
+        });
+        numbers.filter(|n| *n <= MAX_HELD).max()
+    };
+    largest(b"\"next_id\":").map(|next| next.saturating_sub(1)).max(largest(b"\"id\":"))
 }
 
 /// The feed for a project: what was saved, else rebuilt from its manifest. Questions still
@@ -753,22 +790,38 @@ pub fn project_deliveries_with(root: &Path, items: &mut Feed, mut notice: impl F
 
 /// Load a conversation for later edits. A read failure stays read-only until the project is
 /// loaded again. Readable damaged bytes are retained for the required backup before saving.
+///
+/// New items are numbered after every number a star or a saved selection holds, and after what
+/// damaged bytes still say was given out. The conversation may have been rebuilt, or be an older
+/// copy put back, and a mark made on one message must never come to name another.
 pub fn load_for_write(ws: &Workspace) -> LoadedFeed {
     let loaded = read_previous(&ws.root.join(FEED_FILE)).and_then(|previous| match previous {
-        None => Ok((history(ws), None)),
+        None => {
+            let mut items = history(ws);
+            if let Some(last) = last_marked(&ws.root, true) {
+                items.reserve(last);
+                items.show(0, "missing", FeedItem::Error { message: MISSING_NOTICE.into(), remediation: Some(MARKS_LEFT_OUT.into()), log: None });
+            }
+            Ok((items, None))
+        }
         Some(bytes) => match decode(&bytes)? {
-            Some(items) => Ok((items, None)),
+            Some(mut items) => {
+                if let Some(last) = last_marked(&ws.root, false) {
+                    items.reserve(last);
+                }
+                Ok((items, None))
+            }
             None => {
                 let mut items = history(ws);
-                items.show(
-                    0,
-                    "damaged",
-                    FeedItem::Error {
-                        message: DAMAGED_NOTICE.into(),
-                        remediation: Some("The original is unchanged. A complete copy will be kept before saving a new conversation.".into()),
-                        log: None,
-                    },
-                );
+                let marked = last_marked(&ws.root, true);
+                for last in [marked, last_claimed(&bytes)].into_iter().flatten() {
+                    items.reserve(last);
+                }
+                let mut kept = "The original is unchanged. A complete copy will be kept before saving a new conversation.".to_string();
+                if marked.is_some() {
+                    kept = format!("{kept} {MARKS_LEFT_OUT}");
+                }
+                items.show(0, "damaged", FeedItem::Error { message: DAMAGED_NOTICE.into(), remediation: Some(kept), log: None });
                 Ok((items, Some(bytes)))
             }
         },
@@ -872,7 +925,12 @@ pub fn append(ws: &Workspace, item: FeedItem) -> Result<(), ToolError> {
     let path = ws.root.join(FEED_FILE);
     let mut items = match read_previous(&path)? {
         Some(bytes) => match decode(&bytes)? {
-            Some(items) => items,
+            Some(mut items) => {
+                if let Some(last) = last_marked(&ws.root, false) {
+                    items.reserve(last);
+                }
+                items
+            }
             None => {
                 return Err(ToolError::new(ErrorCode::FileError, "This project's saved conversation is damaged, so the notice wasn't saved.")
                     .with_remediation("Reopen the project to read the current conversation. Nothing was written."));
@@ -974,8 +1032,11 @@ fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result
     };
     let backup = damaged.as_ref().map(|_| unused_backup_path(root)).transpose()?;
     if let Some(backup) = &backup {
-        let notice =
-            FeedItem::Error { message: DAMAGED_NOTICE.into(), remediation: Some(format!("The complete original is kept at {}.", backup.display())), log: None };
+        let mut kept_at = format!("The complete original is kept at {}.", backup.display());
+        if last_marked(root, true).is_some() {
+            kept_at = format!("{kept_at} {MARKS_LEFT_OUT}");
+        }
+        let notice = FeedItem::Error { message: DAMAGED_NOTICE.into(), remediation: Some(kept_at), log: None };
         let is_notice = |item: &FeedItem| matches!(item, FeedItem::Error { message, .. } if message == DAMAGED_NOTICE);
         for target in [&mut items, &mut file_items] {
             if let Some(item) = target.iter_mut().find(|item| is_notice(item)) {
@@ -1676,6 +1737,50 @@ mod tests {
         reopened.push(FeedItem::Paused);
         let new = reopened.id(reopened.len() - 1).unwrap();
         assert!(new > removed, "a removed item's id is never given again: {new:?} {removed:?}");
+    }
+
+    /// A conversation rebuilt from damaged bytes goes on after the numbers they still show, with
+    /// nothing starred: an open window or an agent may hold one. A message's words and numbers no
+    /// count reaches are not among them.
+    #[test]
+    fn a_rebuilt_conversation_goes_on_after_the_damaged_files_numbers() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "A game", TargetRef::None).unwrap();
+        let words = serde_json::to_string(r#"Set "next_id":900 and "id":901"#).unwrap();
+        for (damaged, last) in [
+            (r#"{"version":7,"next_id":41,"items":[{"id":3,"at_ms"#.to_string(), 40),
+            (r#"{"items":[{"id": 7,"at_ms":1},{"id":12"#.to_string(), 12),
+            (format!(r#"{{"next_id":5,"items":[{{"id":4,"item":{{"User":{words}}}"#), 4),
+            (format!(r#"{{"next_id":{MAX_NUMBER},"items":[{{"id":{}"#, u64::MAX), 0),
+            (r#""next_id":"id":"#.to_string(), 0),
+        ] {
+            std::fs::write(ws.root.join(FEED_FILE), &damaged).unwrap();
+            let mut feed = load_for_write(&ws);
+            feed.push(FeedItem::Paused);
+            super::save(&ws.root, &mut feed).unwrap();
+            let least = load(&ws).entries().filter_map(|e| e.id.number()).min().unwrap();
+            assert_eq!(least, last + 1, "{damaged}");
+        }
+    }
+
+    /// A star that claims a number no count reaches doesn't use up the conversation's numbers.
+    #[test]
+    fn a_star_with_a_huge_number_renumbers_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "A game", TargetRef::None).unwrap();
+        let mut feed = load_for_write(&ws);
+        // Not numbered from 1, so numbering it again would show.
+        feed.extend([FeedItem::Paused, FeedItem::Paused]);
+        feed.remove(1);
+        super::save(&ws.root, &mut feed).unwrap();
+        let before = ids(&load(&ws));
+        for huge in [MAX_NUMBER, u64::MAX] {
+            std::fs::write(ws.root.join(stars::STARS_FILE), format!(r#"{{"version":1,"items":[{{"id":{huge},"added_ms":0}}]}}"#)).unwrap();
+            for _ in 0..3 {
+                append(&ws, FeedItem::Paused).unwrap();
+            }
+            assert_eq!(ids(&load(&ws))[..before.len()], before[..], "{huge}");
+        }
     }
 
     static CLOCK: AtomicU64 = AtomicU64::new(0);

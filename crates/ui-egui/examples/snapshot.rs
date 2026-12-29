@@ -1165,6 +1165,77 @@ fn main() {
     outline_scenes(&out, w, h, scale, &want);
     needs_you_scenes(&out, w, h, scale, &want);
     open_questions_scenes(&out, w, h, scale, &want);
+    prompt_box_scenes(&out, scale, &want);
+}
+
+/// The prompt box in the smallest window at 200% with nothing waiting for the person: with the
+/// conversation at its end and scrolled back, with a picture, with a long draft, with many files,
+/// and with a plan over it.
+fn prompt_box_scenes(out: &std::path::Path, scale: f32, want: &dyn Fn(&str) -> bool) {
+    use craft_anything_ui_egui::state::{FeedItem, PlanStatus, PlanStep, UserItem};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+    const PICTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/app-icon/craft-anything-1024.png");
+    for (name, back, pictures, videos, draft, plan) in [
+        ("zz-prompt-box-200", false, 0, 0, "", false),
+        ("zz-prompt-box-200-away", true, 0, 0, "", false),
+        ("zz-prompt-box-200-picture", true, 1, 0, "", false),
+        ("zz-prompt-box-200-draft", true, 0, 0, "Make the header blue.\nKeep the tags in the order I added them.\nAdd a search box.", false),
+        ("zz-prompt-box-200-files", true, 1, 5, "Use these", false),
+        ("zz-prompt-box-200-plan", false, 1, 0, "Use this", true),
+    ] {
+        if !want(name) {
+            continue;
+        }
+        let make = move || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            demo::fill_project(&mut a);
+            a.facts.open_questions.clear();
+            if let Some(root) = a.workspace.as_ref().map(|w| w.root.clone()) {
+                craft_anything_ui_egui::try_next::put_away(&mut a, &root);
+            }
+            a.state.feed = [
+                FeedItem::User(UserItem::Text("Make a notes app with tags, a dark theme and a search box".into())),
+                FeedItem::Agent { text: "The list and the editor are in place. Notes save as you type, and tags filter the list.".into(), streaming: false },
+                FeedItem::User(UserItem::Text("Keep the tags in the order I added them".into())),
+                FeedItem::Agent { text: "Done: tags keep the order you added them in, and the dark theme follows the system.".into(), streaming: false },
+            ]
+            .into_iter()
+            .collect();
+            if plan {
+                let steps = ["Lay out the page", "Add the tags", "Add a search box"];
+                let steps = steps.map(|s| PlanStep { text: s.into(), doing: String::new(), status: PlanStatus::Todo }).to_vec();
+                a.state.feed.push(FeedItem::Plan(steps));
+            }
+            a.state.project_input = draft.into();
+            let files = (0..pictures).map(|_| PathBuf::from(PICTURE)).chain((1..=videos).map(|i| PathBuf::from(format!("recording-{i}.mp4"))));
+            a.state.project_attachments = files.collect();
+            a
+        };
+        render_then(out, name, 760.0, 520.0, scale, make, move |harness| {
+            let settle = |harness: &mut egui_kittest::Harness<'static, CraftApp>| {
+                for _ in 0..30 {
+                    harness.step();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            };
+            harness.ctx.set_zoom_factor(2.0);
+            settle(harness);
+            if back {
+                if let Some(feed) = harness.query_by_role_and_label(Role::Group, "Conversation").map(|n| n.rect().center()) {
+                    harness.event(egui::Event::PointerMoved(feed));
+                }
+                harness.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 120.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                settle(harness);
+            }
+        });
+    }
 }
 
 /// The builder's open questions, opened, under a short message and a long one: seven of them, one

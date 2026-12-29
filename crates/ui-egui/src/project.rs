@@ -1721,6 +1721,12 @@ fn status_at(step: Step) -> Status {
 const SHORT_PAGE: f32 = 500.0;
 /// The least the feed keeps when a tall composer needs the room: a few lines, still scrollable.
 const MIN_FEED_HEIGHT: f32 = 80.0;
+
+/// [`MIN_FEED_HEIGHT`], or half of a pane `available` high when that is less.
+fn least_feed(available: f32) -> f32 {
+    MIN_FEED_HEIGHT.min(available * 0.5)
+}
+
 /// About the least the plan takes pinned over the prompt box: its heading, a step and its margins.
 const LEAST_PLAN: f32 = 72.0;
 /// Asks the project's prompt box to take the keyboard on its next frame.
@@ -1801,9 +1807,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     let needs_you = !pending.is_empty() || !unknowns.is_empty() || !suggestions.is_empty() || queued_shown;
     let running = app.running();
     let steps: Option<Vec<PlanStep>> = plan(&app.state.feed).filter(|p| running || p.iter().any(|s| s.status != PlanStatus::Done)).map(<[PlanStep]>::to_vec);
-    // The smallest window at 200% has no height for what waits, with what answers it, and the
-    // prompt box as it usually is: the page's margins and the box give way then, and with no
-    // height even so, the feed keeps the whole card (`needs_you::Need`).
+    // The smallest window at 200% has no height for the prompt box as it usually is with what
+    // waits and what answers it, or with a few lines of the feed: the page's margins and the box
+    // give way then. With no height for a request even so, the feed keeps its whole card
+    // (`needs_you::Need`).
     let slim = egui::Margin { top: theme::space::XXS as i8, bottom: theme::space::XXS as i8, ..roomy };
     // Tight, the gap between two items is gap enough over the prompt box.
     let gap_over_prompt = |tight: bool| if tight { 0.0 } else { chat::COMPOSER_GAP };
@@ -1819,8 +1826,14 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let (margin, plan) = if tight { (slim, 0.0) } else { (roomy, pinned_plan) };
         (page_height - margin.sum().y - gap_over_prompt(tight) - theme::space::SM - least_composer(ctx, tight) - plan).max(0.0)
     };
-    let tight = needs_you && most_for_region(ui.ctx(), false) < region_need.tight && most_for_region(ui.ctx(), true) >= region_need.tight;
+    // With no region to make room for, the page is tight where the prompt box as it usually is would
+    // leave the feed less than it keeps at the least.
+    let usual_most = most_for_region(ui.ctx(), false);
+    let region_fits = needs_you && usual_most.max(most_for_region(ui.ctx(), true)) >= region_need.tight;
+    let tight = usual_most < if region_fits { region_need.tight } else { least_feed((page_height - roomy.sum().y).max(0.0)) };
     let region_most = most_for_region(ui.ctx(), tight);
+    // The region is also where a tight page's plan is.
+    let has_region = needs_you || (tight && steps.is_some());
     let (margin, composer_gap) = (if tight { slim } else { roomy }, gap_over_prompt(tight));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(t.canvas).inner_margin(margin)).show(ui, |ui| {
         let width = ui.available_width();
@@ -1833,7 +1846,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let comp_h = ui.data(|d| d.get_temp::<f32>(comp_id)).unwrap_or(110.0);
         let text_h = ui.data(|d| d.get_temp::<f32>(text_id)).unwrap_or_default();
         let available = ui.available_height().max(0.0);
-        let min_feed = MIN_FEED_HEIGHT.min(available * 0.5);
+        let min_feed = least_feed(available);
         let room_for_feed_and_composer = available - composer_gap - ui.spacing().item_spacing.y;
         // A pinned plan's steps get what's left after everything else, so in a small window they
         // scroll instead of pushing the prompt box's controls out of sight.
@@ -1846,7 +1859,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // The region sits one item gap under the feed's last item (the gap the feed's content ends
         // with) and takes the composer's gap below it, so nothing is extra.
         let region_gap = 0.0;
-        let region_cap = if !needs_you {
+        let region_cap = if !has_region {
             0.0
         } else {
             let share = crate::needs_you::SHARE * available;
@@ -1884,14 +1897,14 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // what a waiting request needs to be answered.
         let kept = if pending.is_empty() && !tight { 0.0 } else { region_need.usual.min(region_cap) };
         let text_limit = room_for_feed_and_composer - min_feed - kept - (comp_h - text_h);
-        let region_h = if !needs_you { 0.0 } else { ui.data(|d| d.get_temp::<f32>(region_id)).unwrap_or(region_cap).min(region_cap) + region_gap };
+        let region_h = if !has_region { 0.0 } else { ui.data(|d| d.get_temp::<f32>(region_id)).unwrap_or(region_cap).min(region_cap) + region_gap };
         // The plan is one line there while a request waits, or while there's no height for it over
         // the prompt box; else it stays pinned.
         let plan_in_region = (!pending.is_empty() || tight) && region_cap > 0.0;
         let limits =
             Room { pane: available, text: text_limit, plan: (room_for_feed_and_composer - min_feed - (comp_h - plan_shown)).max(0.0), plan_in_region, tight };
         // The feed keeps its few lines unless the prompt box and what needs the person need them.
-        let feed_floor = if !needs_you { min_feed } else { min_feed.min(room_for_feed_and_composer - comp_must - region_h).max(0.0) };
+        let feed_floor = min_feed.min(room_for_feed_and_composer - comp_must - region_h).max(0.0);
         let feed_h = (room_for_feed_and_composer - comp_h - region_h).max(feed_floor);
         // The requests "Needs you" shows this frame: their items in the feed are one compact row
         // each, so their choices are on screen once. With no room for the region (a pane the
@@ -1912,7 +1925,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let jump = ui.data_mut(|d| d.remove_temp::<bool>(jump_id)).unwrap_or(false);
         // On a short page the button would cover much of what little shows: it takes a row of its
         // own under the feed, the gap over the prompt box where that is free, while it shows.
-        let region_shows = needs_you && region_cap > 0.0;
+        let region_shows = has_region && region_cap > 0.0;
         let jump_gap = if region_shows { 0.0 } else { composer_gap + ui.spacing().item_spacing.y };
         let jump_row = (theme::ControlSize::Small.height() + theme::space::XS * 2.0 - jump_gap).max(0.0);
         let short_page = page_height < SHORT_PAGE;
@@ -3565,6 +3578,11 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
         ui.data_mut(|d| {
             d.insert_temp(egui::Id::unique(PROMPT_BOX_BOTTOM), bottom);
             d.insert_temp(least_id, least);
+            // Something over the box's text went (a picture, a notice): how tall it usually is was
+            // measured with it, and would keep the page tight for nothing.
+            if room.tight && before.is_some_and(|b| least < b - 0.5) {
+                d.remove::<f32>(least_composer_key(false));
+            }
         });
         if before.is_none_or(|b| (b - least).abs() > 0.5) {
             ui.ctx().request_discard("the least the prompt box needs changed");

@@ -146,6 +146,7 @@ No saved findings yet
 What tools find is saved here; nothing runs again to show it.
 Ask about this
 Attached: {what}
+Attached files
 Remove the attachment
 Extracted by
 No separate AI
