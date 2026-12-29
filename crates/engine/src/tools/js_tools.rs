@@ -280,7 +280,14 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             for e in entries {
                 ctx.cancel.check()?;
                 input.listing.push((e.path.clone(), e.size));
-                if !wanted(&e.path, p.include_node_modules) || !budget.admit(e.size) {
+                if !wanted(&e.path, p.include_node_modules) {
+                    continue;
+                }
+                if !budget.admit(e.size) {
+                    // A companion refused here is named, so the limitation says which file is missing.
+                    if e.unpacked {
+                        unread.push((e.path.clone(), "over the file or size limits".into()));
+                    }
                     continue;
                 }
                 if e.unpacked {
@@ -856,16 +863,11 @@ mod tests {
             assert_eq!(v["coverage"]["status"], "partial", "{v}");
             v["limitations"].as_array().unwrap().iter().any(|l| l["message"].as_str().unwrap().contains(&format!("{name} (")))
         };
-        // Two files are kept beside the archive: this text is as long as the offsets it replaces.
-        let small = b"exports.bridge = 1;\n";
-        let mut asar = fx::asar(&[("main.js", &[b' '; 1000]), ("native/bridge.js", small), ("native/next.js", small)]);
-        for offset in [br#""offset":"1000""#, br#""offset":"1020""#] {
-            let at = asar.windows(15).position(|w| w == offset).unwrap();
-            asar[at..at + 15].copy_from_slice(br#""unpacked":true"#);
-        }
+        // Two files are kept beside the archive, recorded at the sizes they are written at below, so a
+        // size mismatch cannot refuse them before the budgets are tested.
+        let asar = fx::asar_with_unpacked(&[("main.js", &[b' '; 1000])], &[("native/bridge.js", &[b' '; 1400]), ("native/next.js", &[b' '; 1290])]);
         let asar = write("app.asar", &asar);
         assert!(said(&call(&e, "js_app_map", json!({"input_path": asar})).unwrap(), "native/bridge.js"));
-        // Both are longer than the archive says.
         for (name, long) in [("bridge", 1400), ("next", 1290)] {
             write(&format!("app.asar.unpacked/native/{name}.js"), &vec![b' '; long]);
         }
