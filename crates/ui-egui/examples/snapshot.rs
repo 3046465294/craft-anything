@@ -448,6 +448,36 @@ fn main() {
             }
         });
     }
+    // The Approvals menu open from the prompt box's row, with one kind off Default, at a usual size
+    // and in the smallest window.
+    for (name, width, height) in [("zz-prompt-row-approvals-open", 1280.0, 820.0), ("zz-prompt-row-approvals-open-smallest", 760.0, 520.0)] {
+        if !want(name) {
+            continue;
+        }
+        let make = || {
+            use craft_anything_engine::workspace::{ActionKind, Approval};
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            demo::fill_project(&mut a);
+            a.state.feed.retain(|i| !matches!(i, craft_anything_ui_egui::state::FeedItem::Ask { .. }));
+            if let Some(ws) = a.workspace.as_mut() {
+                ws.manifest.approvals.insert(ActionKind::Publish, Approval::Ask);
+            }
+            a
+        };
+        render_then(&out, name, width, height, scale, make, |harness| {
+            use egui_kittest::kittest::Queryable as _;
+            // Approvals itself, or the Options button it folds into where the row has no room.
+            let approvals = |n: &egui_kittest::kittest::AccessKitNode<'_>| {
+                n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("Approvals"))
+            };
+            if harness.query_by(approvals).is_none() {
+                harness.get_by_role_and_label(egui::accesskit::Role::Button, "Options").click();
+                harness.run_steps(4);
+            }
+            harness.get_by(approvals).click();
+            harness.run_steps(12);
+        });
+    }
     // A build the app closed on mid-way: the Continue card.
     if want("project-interrupted") {
         render(&out, "project-interrupted", w, h, scale, || {
