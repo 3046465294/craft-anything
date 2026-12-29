@@ -219,6 +219,15 @@ pub enum Speaker<'a> {
     Builder(&'a str),
 }
 
+/// Who said `item`, by the builder's name; `None` for one nobody said.
+pub fn speaker_of<'a>(item: &FeedItem, builder: &'a str) -> Option<Speaker<'a>> {
+    match item {
+        FeedItem::User(_) => Some(Speaker::You),
+        FeedItem::Agent { .. } => Some(Speaker::Builder(builder)),
+        _ => None,
+    }
+}
+
 /// How a speaker is marked wherever it is named (over a message, in the outline).
 pub struct Mark {
     pub icon: &'static str,
@@ -239,8 +248,9 @@ pub fn mark(who: Speaker<'_>, t: &Tokens) -> Mark {
 /// A small mark and a name over a message, on the side the message sits: the person's on the
 /// trailing edge, the builder's on the leading one. The mark is a picture whose name says what
 /// the speaker is (a person, the builder), so it is told apart by its shape and its words, not
-/// only its colour.
-pub fn speaker(ui: &mut Ui, who: Speaker<'_>) {
+/// only its colour. `keep`: room kept free at the row's other end for the message's actions, which
+/// also makes it as tall as they are (0 for none). Returns where the mark and the name are.
+pub fn speaker(ui: &mut Ui, who: Speaker<'_>, keep: f32) -> Rect {
     let t = Tokens::get(ui.ctx());
     let Mark { icon, name, role, tint } = mark(who, &t);
     let layout = match who {
@@ -250,13 +260,19 @@ pub fn speaker(ui: &mut Ui, who: Speaker<'_>) {
     let font = theme::medium(theme::LABEL);
     // A row of its own height: a layout given the scroll area's open height would centre in it.
     let height = theme::icon::MD.max(ui.fonts_mut(|f| f.row_height(&font)));
+    let height = if keep > 0.0 { height.max(ControlSize::Small.height()) } else { height };
     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), layout, |ui| {
+        ui.set_min_height(height);
         ui.spacing_mut().item_spacing.x = theme::space::XS;
         let (rect, mark) = ui.allocate_exact_size(Vec2::splat(theme::icon::MD), Sense::hover());
         icons::paint(ui, rect, icon, theme::icon::MD, tint);
         mark.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &role));
-        ui.add(egui::Label::new(RichText::new(name).font(font).color(t.text_dim)).selectable(false).truncate());
-    });
+        let name = egui::WidgetText::from(RichText::new(name).font(font).color(t.text_dim));
+        let most = (ui.available_width() - keep).max(1.0);
+        let name = name.into_galley(ui, Some(egui::TextWrapMode::Truncate), most, egui::TextStyle::Body);
+        rect.union(ui.add(egui::Label::new(name).selectable(false)).rect)
+    })
+    .inner
 }
 
 /// How a builder's message came out this frame.
@@ -265,19 +281,17 @@ pub struct Prose {
     pub open: bool,
     /// Its height is changing (folding or unfolding), so it isn't the one to remember.
     pub moving: bool,
-    /// Where its words are shown (without "Show more"); its copy button is at its top right.
-    pub rect: Rect,
 }
 
-/// A builder's message on the page, in line with its name and as wide as the column, with its copy
-/// button in a column of its own. A finished message taller than [`PROSE_LINES`] lines is cut there with a fade and a "Show
-/// more" button; a message still arriving is never cut. `beside`: room kept left of the copy
-/// button for one more button (none in Simple mode).
-pub fn prose(ui: &mut Ui, id: egui::Id, text: &str, streaming: bool, glossary: bool, beside: f32) -> Prose {
+/// A builder's message on the page, in line with its name and as wide as the column. A finished
+/// message taller than [`PROSE_LINES`] lines is cut there with a fade and a "Show more" button; a
+/// message still arriving is never cut. `beside`: room kept free on its right for the message's
+/// actions; `actions` draws them, given where the words are shown.
+pub fn prose(ui: &mut Ui, id: egui::Id, text: &str, streaming: bool, glossary: bool, beside: f32, actions: impl FnOnce(&mut Ui, Rect)) -> Prose {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let width = ui.available_width();
-    let content = (width - GUTTER - chat::COPY - theme::space::XS - beside).max(1.0);
+    let content = (width - GUTTER - beside).max(1.0);
     let top = ui.cursor().min;
     let text_at = top + Vec2::new(GUTTER.min(width), 0.0);
     let open_id = id.with("open");
@@ -310,9 +324,9 @@ pub fn prose(ui: &mut Ui, id: egui::Id, text: &str, streaming: bool, glossary: b
     };
     let rect = Rect::from_min_size(top, Vec2::new(width, shown));
     ui.advance_cursor_after_rect(rect);
-    chat::copy_button(ui, rect, egui::pos2(rect.right() - chat::COPY, rect.top()), text);
+    actions(ui, rect);
     if !long {
-        return Prose { open, moving: false, rect };
+        return Prose { open, moving: false };
     }
     if openness < 1.0 {
         // The last lines fade into the page, so the cut reads as "there's more".
@@ -336,7 +350,7 @@ pub fn prose(ui: &mut Ui, id: egui::Id, text: &str, streaming: bool, glossary: b
     if more.inner.clicked() {
         ui.data_mut(|d| d.insert_temp(open_id, !open));
     }
-    Prose { open, moving: openness > 0.0 && openness < 1.0, rect }
+    Prose { open, moving: openness > 0.0 && openness < 1.0 }
 }
 
 /// "Show more" under a cut message, "Show less" once it's whole: a quiet button that reports

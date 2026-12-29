@@ -3282,6 +3282,12 @@ branch and merged into that one after review and green checks.
       request whose save comes back after its build ended is started or said to be held, from how
       that build ended — branch
       `bugfix/r2.14-review-fixes`
+- [x] Actions on a message, in both modes: Copy, "Open in its own window" and Star show together
+      beside it under the pointer or with the keyboard in them, and are registered commands; the
+      side panel has a Starred tab that lists the starred messages, goes to one, opens it and
+      takes its star off; a message's own window stays in view while the conversation goes on,
+      several at once — branch `feature/r2.14-message-actions`
+- [ ] Select messages and save them as a named selection to open later
 - [ ] Leave the time a build waited for the person's answers or approvals out of its estimate:
       record each wait (approvals and questions are answered in other processes too, so through
       the project's inbox) and subtract it from the round's time

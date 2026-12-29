@@ -110,6 +110,8 @@ pub enum Meaning {
     Queue,
     /// Marked by the person to find again (a starred message). Not a pinned build.
     Star,
+    /// Open something in a window of its own (a message, a build's activity).
+    OwnWindow,
     /// The conversation as a list of what was said and done.
     Outline,
     /// The AI that answers questions (the title bar's choice of one).
@@ -133,7 +135,7 @@ pub enum Meaning {
 }
 
 impl Meaning {
-    pub const ALL: [Meaning; 49] = [
+    pub const ALL: [Meaning; 50] = [
         Meaning::Close,
         Meaning::Delete,
         Meaning::Fold,
@@ -173,6 +175,7 @@ impl Meaning {
         Meaning::Cards,
         Meaning::Queue,
         Meaning::Star,
+        Meaning::OwnWindow,
         Meaning::Outline,
         Meaning::Ai,
         Meaning::Simple,
@@ -227,6 +230,7 @@ impl Meaning {
             Meaning::Cards => "layout-grid",
             Meaning::Queue => "list-end",
             Meaning::Star => "star",
+            Meaning::OwnWindow => "picture-in-picture-2",
             Meaning::Outline => "list",
             Meaning::Ai => "brain",
             Meaning::Simple => "sprout",
@@ -276,8 +280,20 @@ pub fn button(ui: &mut egui::Ui, name: &str, size: crate::theme::ControlSize, se
 
 /// [`button`] in a box of any size, for the title bar, whose sizes follow the window's chrome.
 pub fn button_box(ui: &mut egui::Ui, name: &str, box_size: f32, selected: bool, tooltip: &str) -> Response {
-    let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+    drawn(ui, rect, resp, name, selected, tooltip)
+}
+
+/// [`button`] at `rect` with an id of its own, for a button laid over what is already drawn: its
+/// caller can ask whether it has the keyboard before drawing it.
+pub fn button_at(ui: &mut egui::Ui, rect: Rect, id: egui::Id, name: &str, tooltip: &str) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    drawn(ui, rect, resp, name, false, tooltip)
+}
+
+fn drawn(ui: &egui::Ui, rect: Rect, resp: Response, name: &str, selected: bool, tooltip: &str) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let box_size = rect.height();
     if selected {
         ui.painter().rect_filled(rect, t.radius_sm, t.accent_soft);
     } else {

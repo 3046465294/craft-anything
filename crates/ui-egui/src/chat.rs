@@ -478,16 +478,17 @@ pub(crate) fn copy_button(ui: &mut Ui, over: egui::Rect, at: egui::Pos2, text: &
 /// beside it. Labels in a right-to-left row don't wrap by themselves, so a long prompt would run
 /// off the side: wrap it inside the bubble.
 pub(crate) fn user_bubble(ui: &mut Ui, text: &str, dense: bool) {
-    user_bubble_beside(ui, text, dense, 0.0);
+    let (bubble, at) = user_bubble_beside(ui, text, dense, COPY);
+    copy_button(ui, bubble, at, text);
 }
 
-/// [`user_bubble`], keeping `beside` points left of its copy button for one more button. Returns
-/// the bubble's rect and where that button's top left goes.
+/// The bubble of [`user_bubble`] with no button, keeping `beside` points free on its left for
+/// what goes there. Returns the bubble's rect and where that starts, level with the first line.
 pub(crate) fn user_bubble_beside(ui: &mut Ui, text: &str, dense: bool, beside: f32) -> (egui::Rect, egui::Pos2) {
     let t = Tokens::get(ui.ctx());
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         let shown = bubble(&t, true, dense).show(ui, |ui| {
-            let most = (ui.available_width() - COPY - 4.0 - beside).min(560.0);
+            let most = (ui.available_width() - theme::space::XS - beside).clamp(1.0, 560.0);
             // Laid out first, so the bubble takes the text's own width: a layout nested in this
             // right-to-left row starts at its left edge and would stretch the bubble to `most`. The
             // bubble sits on the right; its lines still read from the left.
@@ -497,8 +498,7 @@ pub(crate) fn user_bubble_beside(ui: &mut Ui, text: &str, dense: bool, beside: f
         });
         let r = shown.response.rect;
         let top = r.top() + f32::from(margin(dense).top) - 1.0;
-        copy_button(ui, r, egui::pos2(r.left() - COPY - 4.0, top), text);
-        (r, egui::pos2(r.left() - COPY - 4.0 - beside, top))
+        (r, egui::pos2(r.left() - theme::space::XS - beside, top))
     })
     .inner
 }

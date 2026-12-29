@@ -1,29 +1,28 @@
-//! Starred messages (R2.14, Advanced mode): a star on what the person or the builder said, to find
-//! it again in the outline (`crate::outline`). The stars are the engine's (`workspace::stars`),
-//! kept in the project, so they outlive the app and the CLI and MCP change the same ones
-//! (`project_star_add`, `project_star_remove`, `project_stars_list`).
+//! Starred messages (R2.14): a star on what the person or the builder said, to find it again under
+//! the side panel's Starred tab ([`show`]) and with the outline's Starred filter
+//! (`crate::outline`). The stars are the engine's (`workspace::stars`), kept in the project, so
+//! they outlive the app and the CLI and MCP change the same ones (`project_star_add`,
+//! `project_star_remove`, `project_stars_list`).
 //!
 //! Not the sidebar's pinned builds: a pin keeps a copy of a build to open; a star marks a message.
 //! They have their own words and their own icon so the two are never confused.
 //!
-//! Each message's star button shows while the pointer is over the message or the button has the
-//! keyboard, and always on a starred message, where it is the mark. "Star this message" and
-//! "Unstar this message" act on the message the keyboard is in.
+//! A message's star is one of its actions (`crate::message_actions`), and always shows on a starred
+//! message, where it is the mark. "Star or unstar this message" acts on the message the keyboard
+//! is in.
 
-use crate::CraftApp;
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::theme::{self, ControlSize, Tokens};
+use crate::{CraftApp, feed_view, icons, message_actions, widgets};
 use craft_anything_ai::rebuild::feed::FeedId;
 use craft_anything_engine::evidence::ToolError;
 use craft_anything_engine::tools::star_tools::{ADD_TOOL, REMOVE_TOOL};
+use craft_anything_engine::workspace::Workspace;
 use craft_anything_engine::workspace::stars;
-use egui::{Rect, Ui, Vec2};
+use egui::{Id, Rect, Sense, Ui, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-
-/// The side of a message's star button: as its copy button.
-pub const SIDE: f32 = ControlSize::Small.height();
 
 /// The app's view of every project's stars.
 #[derive(Default)]
@@ -57,53 +56,191 @@ pub fn unreadable(app: &mut CraftApp, root: &Path) -> Option<String> {
     app.stars.read.get(root).and_then(|r| r.as_ref().err().cloned())
 }
 
-/// A message's star button at `at`, over the message `over`: shown while the pointer is over the
-/// message or the button has the keyboard, and always on a starred message, where it is the mark
-/// (an icon, the "starred" state screen readers hear, and the accent: never colour alone). It is
-/// always laid out, so Tab reaches it. True when it was pressed.
-pub fn button(ui: &mut Ui, over: Rect, at: egui::Pos2, starred: bool) -> bool {
-    let at = Rect::from_min_size(at, Vec2::splat(SIDE));
-    let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at));
-    let shown = starred || ui.rect_contains_pointer(over.union(at)) || ui.memory(|m| m.has_focus(slot.next_auto_id()));
-    if !shown {
-        slot.set_opacity(0.0);
-    }
-    let name = if starred { tr("Unstar this message") } else { tr("Star this message") };
-    let t = Tokens::get(slot.ctx());
-    let (rect, resp) = slot.allocate_exact_size(Vec2::splat(SIDE), egui::Sense::click());
-    let h = crate::widgets::hover_t(&slot, &resp);
+/// A message's star, at `rect`: on for a starred message, which it marks (an icon, the state
+/// screen readers hear, and the accent: never colour alone).
+pub fn toggle(ui: &mut Ui, rect: Rect, id: Id, starred: bool) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(rect, id, Sense::click());
+    let h = widgets::hover_t(ui, &resp);
     let fill = if starred { t.accent_soft } else { theme::mix(egui::Color32::TRANSPARENT, t.hover, h) };
-    slot.painter().rect_filled(rect, t.radius_sm, fill);
+    ui.painter().rect_filled(rect, t.radius_sm, fill);
     let tint = if starred { t.accent_ink } else { theme::mix(t.icon, t.text, h) };
-    crate::icons::paint(&slot, rect, crate::icons::Meaning::Star.icon(), theme::icon::SM, tint);
-    crate::widgets::focus_ring(&slot, &resp, rect);
+    icons::paint(ui, rect, icons::Meaning::Star.icon(), theme::icon::SM, tint);
+    widgets::focus_ring(ui, &resp, rect);
     // A toggle keeps one name; its state says whether it is on.
     let label = tr("Star");
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, starred, &label));
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&name);
-    resp.clicked()
+    let tip = if starred { tr("Unstar this message") } else { tr("Star this message") };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
 }
 
 /// "Star or unstar this message": on the message the keyboard is in, or says why it can't.
 pub fn star_focused(app: &mut CraftApp) {
-    if app.beginner() {
-        return app.toast(tr("Stars are part of Advanced mode. Switch to Advanced at the top of the window to use them."), true);
-    }
-    let Some(root) = app.workspace.as_ref().map(|w| w.root.clone()) else { return };
-    let Some(id) = app.outline.focused.as_ref().filter(|(r, _)| *r == root).map(|(_, id)| id.clone()) else {
-        return app.toast(tr("Move the keyboard to a message first, then star it."), true);
-    };
-    let starrable = app
-        .state
-        .feed
-        .position(&id)
-        .and_then(|i| app.state.feed.get(i))
-        .is_some_and(|item| matches!(item, crate::state::FeedItem::User(_) | crate::state::FeedItem::Agent { .. }));
-    if !starrable {
-        return app.toast(tr("Only a message can be starred: move the keyboard to one of yours or the builder's."), true);
-    }
+    let Some((root, id)) = message_actions::focused(app) else { return };
     let on = id.number().is_some_and(|n| of(app, &root).contains(&n));
     app.set_star(&id, !on);
+}
+
+/// How many lines of a message a row of the Starred tab shows.
+const ROW_LINES: usize = 2;
+/// More of a message than those lines hold in the widest panel: the rest isn't laid out.
+const ROW_CHARS: usize = 400;
+/// The most of a message its tooltip shows: a long one would run past the window. The row's name
+/// has the whole of it, and its own window shows it.
+const TIP_CHARS: usize = 600;
+
+fn row_id(root: &Path, n: u64) -> Id {
+    Id::unique(("starred-row", root, n))
+}
+
+/// What was pressed in the Starred tab.
+enum Pressed {
+    GoTo(FeedId),
+    Open(FeedId),
+    Unstar(FeedId),
+}
+
+/// The side panel's Starred tab: the starred messages in the conversation's order, each with who
+/// said it, when, and its first lines. Choosing one goes to it in the conversation; its two
+/// buttons open it in a window of its own and take its star off.
+pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let t = Tokens::get(ui.ctx());
+    let starred = of(app, &ws.root);
+    if let Some(why) = unreadable(app, &ws.root) {
+        let lead = tr("Stars couldn't be read:");
+        crate::notice::Notice::warning(&format!("{lead} {why}")).show(ui);
+        return;
+    }
+    let builder = app.resolve_builder(ws.manifest.builder.as_deref()).unwrap_or_else(|| tr("The builder"));
+    let feed = &app.state.feed;
+    // Only the starred ones are kept, none copied; a star whose message is gone isn't shown.
+    let rows: Vec<_> = feed.entries().filter(|e| e.id.number().is_some_and(|n| starred.contains(&n)) && message_actions::is_kept(e.item, &e.id)).collect();
+    if rows.is_empty() {
+        if !starred.is_empty() && crate::project::reading_conversation(app, &ws.root) {
+            widgets::working_since(ui, "Reading the conversation", None, None, None);
+            return;
+        }
+        ui.add(egui::Label::new(egui::RichText::new(tr("No starred messages yet.")).font(theme::semibold(theme::BODY))).wrap());
+        ui.add_space(theme::space::XS);
+        let keys = crate::commands::keys(ui.ctx(), crate::palette::AppCommand::StarMessage).unwrap_or_default();
+        let how = trf(
+            "Point at a message in the conversation and press its star, or move the keyboard to it and press {keys}. It is listed here, to find it again.",
+            &[("keys", &keys)],
+        );
+        ui.add(egui::Label::new(egui::RichText::new(how).color(t.text_dim)).wrap());
+        return;
+    }
+    let (mut pressed, mut focus) = (None, None);
+    let list = ui.scope_builder(egui::UiBuilder::new().id_salt("starred-list"), |ui| {
+        ui.spacing_mut().item_spacing.y = theme::space::XS;
+        for (i, e) in rows.iter().enumerate() {
+            let Some(n) = e.id.number() else { continue };
+            if let Some(p) = starred_row(ui, row_id(&ws.root, n), e, &builder, &t) {
+                // The row goes with its star: the keyboard goes to the one that takes its place,
+                // or to the tab when none does.
+                if matches!(p, Pressed::Unstar(_)) {
+                    let next = rows.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| rows.get(j))).and_then(|e| e.id.number());
+                    focus = Some(next.map_or_else(|| crate::project_side::tab_focus_id(crate::state::SideTab::Starred), |n| row_id(&ws.root, n)));
+                }
+                pressed = Some(p);
+            }
+        }
+        ui.unique_id()
+    });
+    // Once every row is drawn: a row drawn after the click gives up the keyboard to it.
+    if let Some(to) = focus {
+        ui.memory_mut(|m| m.request_focus(to));
+    }
+    let r = list.response.rect;
+    ui.ctx().accesskit_node_builder(list.inner, |node| {
+        node.set_role(egui::accesskit::Role::List);
+        node.set_label(tr("Starred messages"));
+        node.set_bounds(egui::accesskit::Rect { x0: r.min.x.into(), y0: r.min.y.into(), x1: r.max.x.into(), y1: r.max.y.into() });
+    });
+    match pressed {
+        Some(Pressed::GoTo(id)) => crate::outline::go_to(app, &ws.root, id),
+        Some(Pressed::Open(id)) => crate::message_window::open(app, ui.ctx(), &id),
+        Some(Pressed::Unstar(id)) => app.set_star(&id, false),
+        None => {}
+    }
+}
+
+/// One row: who and when with the two buttons, then the message's first lines, cut to fit.
+fn starred_row(ui: &mut Ui, id: Id, e: &craft_anything_ai::rebuild::feed::FeedEntry<'_>, builder: &str, t: &Tokens) -> Option<Pressed> {
+    let words = message_actions::words(e.item)?;
+    let who = feed_view::speaker_of(e.item, builder)?;
+    let mark = feed_view::mark(who, t);
+    let when = e.at_ms.map(crate::make::ago);
+    let side = ControlSize::Small.height();
+    let pad = theme::space::SM;
+    let width = ui.available_width();
+    let font = egui::FontId::proportional(theme::SMALL);
+    let mut job = egui::text::LayoutJob::simple(plain(&words, ROW_CHARS), font, t.text, (width - 2.0 * pad).max(1.0));
+    job.wrap.max_rows = ROW_LINES;
+    let lines = ui.fonts_mut(|f| f.layout_job(job));
+    let height = pad + side + theme::space::XXS + lines.size().y + pad;
+    let (_, rect) = ui.allocate_space(vec2(width, height));
+    let resp = ui.interact(rect, id, Sense::click());
+    widgets::list_row_look(ui, &resp, rect, false);
+    let top = Rect::from_min_size(rect.min + Vec2::splat(pad), vec2((width - 2.0 * pad).max(1.0), side));
+    // The right end: open, then the star.
+    let star_at = Rect::from_min_size(pos2(top.right() - side, top.top()), Vec2::splat(side));
+    let open_at = star_at.translate(vec2(-side - theme::space::XXS, 0.0));
+    let glyph = theme::icon::SM;
+    icons::paint(ui, Rect::from_min_size(pos2(top.left(), top.center().y - glyph / 2.0), Vec2::splat(glyph)), mark.icon, glyph, mark.tint);
+    let mut head = egui::text::LayoutJob::default();
+    head.append(&mark.name, 0.0, egui::TextFormat { font_id: theme::medium(theme::SMALL), color: t.text, ..Default::default() });
+    if let Some(w) = &when {
+        head.append(w, theme::space::SM, egui::TextFormat { font_id: egui::FontId::proportional(theme::CAPTION), color: t.text_dim, ..Default::default() });
+    }
+    let name_at = top.left() + glyph + theme::space::XS;
+    head.wrap = egui::text::TextWrapping::truncate_at_width((open_at.left() - theme::space::XS - name_at).max(1.0));
+    let head = ui.fonts_mut(|f| f.layout_job(head));
+    ui.painter().galley(pos2(name_at, top.center().y - head.size().y / 2.0), head, t.text);
+    ui.painter().galley(pos2(top.left(), top.bottom() + theme::space::XXS), lines, t.text);
+    // The whole message is its name.
+    resp.widget_info(|| {
+        let said = trf("{who}: {what}", &[("who", &mark.name), ("what", &words)]);
+        let said = match &when {
+            Some(w) => trf("{what}, {when}", &[("what", &said), ("when", w)]),
+            None => said,
+        };
+        egui::WidgetInfo::labeled(egui::Role::ListItem, true, said)
+    });
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(crate::evidence_ui::truncate(&words, TIP_CHARS)).wrap());
+    });
+    let opened = icons::button_at(ui, open_at, id.with("open"), icons::Meaning::OwnWindow.icon(), "Open in its own window");
+    let unstarred = toggle(ui, star_at, id.with("star"), true);
+    if opened.clicked() {
+        Some(Pressed::Open(e.id.clone()))
+    } else if unstarred.clicked() {
+        Some(Pressed::Unstar(e.id.clone()))
+    } else {
+        resp.clicked().then(|| Pressed::GoTo(e.id.clone()))
+    }
+}
+
+/// The start of a message, its first `chars` characters or so, on one line: without the marks for
+/// headings, lists, bold and code, which its row would show as they were typed.
+fn plain(text: &str, chars: usize) -> String {
+    let mut out = String::new();
+    let bare = |l: &str| -> String {
+        let l = l.trim_start().trim_start_matches('#').trim();
+        l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).unwrap_or(l).to_string()
+    };
+    for line in text.lines().map(bare).filter(|l| !l.is_empty() && !l.starts_with("```")) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&line.replace("**", "").replace('`', ""));
+        if let Some((cut, _)) = out.char_indices().nth(chars) {
+            out.truncate(cut);
+            break;
+        }
+    }
+    out
 }
 
 impl CraftApp {

@@ -1495,6 +1495,104 @@ fn outline_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn 
             }
         });
     }
+    // A message's actions (under the pointer, on a person's and a builder's message, and on a
+    // starred one with the pointer away), the starred messages in the side panel, and a message in
+    // its own window (drawn inside the app's here).
+    let long = "Keep the tags in the order I added them, show how many notes each one has, and let me rename a tag \
+                without losing the notes under it. When the last note with a tag goes, the tag goes too.";
+    let reply = "**Tags** keep the order you added them in.\n\n- Each tag shows how many notes it has.\n- Renaming a tag keeps its notes.\n\n\
+                 To try it, run `npm start` and open the sidebar. I left the old tag file in place, so nothing is lost if you go back to the last version.";
+    #[derive(Clone, Copy, PartialEq)]
+    enum Do {
+        Nothing,
+        /// Put the pointer on the message that starts with this.
+        Point(&'static str),
+        Window,
+    }
+    for (name, width, height, mode, tab, starred, act, zoom) in [
+        ("zz-message-actions-you", w, h, Mode::Beginner, SideTab::Overview, true, Do::Point("Keep the tags"), 1.0),
+        ("zz-message-actions-builder", w, h, Mode::Beginner, SideTab::Overview, true, Do::Point("Tags keep"), 1.0),
+        ("zz-message-actions-advanced", w, h, Mode::Experienced, SideTab::Overview, true, Do::Point("Tags keep"), 1.0),
+        ("zz-message-actions-smallest", 760.0, 520.0, Mode::Beginner, SideTab::Overview, true, Do::Point("Keep the tags"), 1.0),
+        ("zz-message-actions-200", 760.0, 520.0, Mode::Beginner, SideTab::Overview, true, Do::Point("Keep the tags"), 2.0),
+        ("zz-message-actions-builder-200", 760.0, 520.0, Mode::Beginner, SideTab::Overview, true, Do::Point("Tags keep"), 2.0),
+        ("zz-starred", w, h, Mode::Beginner, SideTab::Starred, true, Do::Nothing, 1.0),
+        ("zz-starred-advanced", w, h, Mode::Experienced, SideTab::Starred, true, Do::Nothing, 1.0),
+        ("zz-starred-smallest", 760.0, 520.0, Mode::Experienced, SideTab::Starred, true, Do::Nothing, 1.0),
+        ("zz-starred-200", 760.0, 520.0, Mode::Experienced, SideTab::Starred, true, Do::Nothing, 2.0),
+        ("zz-starred-empty", w, h, Mode::Beginner, SideTab::Starred, false, Do::Nothing, 1.0),
+        ("zz-message-window", w, h, Mode::Beginner, SideTab::Starred, true, Do::Window, 1.0),
+        ("zz-message-window-200", 760.0, 520.0, Mode::Beginner, SideTab::Starred, true, Do::Window, 2.0),
+    ] {
+        if !want(name) {
+            continue;
+        }
+        let Some(ws) = project(name) else { continue };
+        let mut f = craft_anything_engine::feed::load_for_write(&ws);
+        f.push(FeedItem::User(UserItem::Text(long.into())));
+        f.push(FeedItem::Agent { text: reply.into(), streaming: false });
+        f.push(FeedItem::User(UserItem::Text("Try again".into())));
+        if craft_anything_engine::feed::save(&ws.root, &mut f).is_err() {
+            continue;
+        }
+        let ids: Vec<u64> = craft_anything_engine::feed::load(&ws).entries().filter_map(|e| e.id.number()).collect();
+        for id in ids.iter().rev().take(if starred { 2 } else { 0 }) {
+            let _ = stars::add(&ws, *id);
+        }
+        if !starred {
+            for s in stars::read(&ws.root).unwrap_or_default() {
+                let _ = stars::remove(&ws, s.id);
+            }
+        }
+        let make = app(ws, mode, None);
+        let make = move || {
+            let mut a = make();
+            a.state.side_tab = tab;
+            a
+        };
+        render_then(out, name, width, height, scale, make, move |harness| {
+            settle(harness);
+            if zoom != 1.0 {
+                harness.ctx.set_zoom_factor(zoom);
+                settle(harness);
+            }
+            if tab == SideTab::Starred && !craft_anything_ui_egui::panes::is_open(harness.state(), craft_anything_ui_egui::panes::Pane::Side) {
+                craft_anything_ui_egui::panes::set_open(harness.state_mut(), craft_anything_ui_egui::panes::Pane::Side, true);
+                settle(harness);
+            }
+            match act {
+                Do::Nothing => {}
+                Do::Point(start) => {
+                    // Its top in view, then the pointer on its first line.
+                    let id = harness.state().state.feed.entries().find_map(|e| {
+                        craft_anything_ui_egui::message_actions::words(e.item).filter(|w| w.replace("**", "").starts_with(start)).map(|_| e.id.clone())
+                    });
+                    let root = harness.state().workspace.as_ref().map(|w| w.root.clone());
+                    harness.state_mut().outline.goto = root.zip(id);
+                    settle(harness);
+                    harness.ctx.memory_mut(|m| m.stop_text_input());
+                    settle(harness);
+                    let at = harness
+                        .query_all_by(|n| n.role() == egui::accesskit::Role::Label && n.value().or_else(|| n.label()).is_some_and(|l| l.starts_with(start)))
+                        .last()
+                        .map(|n| n.rect());
+                    if let Some(at) = at {
+                        harness.hover_at(at.left_top() + egui::vec2(12.0, if zoom > 1.0 { -4.0 } else { 8.0 }));
+                    }
+                    settle(harness);
+                }
+                Do::Window => {
+                    let id = harness.state().state.feed.entries().rfind(|e| matches!(e.item, FeedItem::Agent { .. })).map(|e| e.id);
+                    let ctx = harness.ctx.clone();
+                    if let Some(id) = id {
+                        craft_anything_ui_egui::message_window::open(harness.state_mut(), &ctx, &id);
+                    }
+                    settle(harness);
+                    settle(harness);
+                }
+            }
+        });
+    }
 }
 
 /// Make with the estimate under Start: several earlier builds, one, ones that reported no price,

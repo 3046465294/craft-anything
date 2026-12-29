@@ -79,6 +79,7 @@ impl CraftApp {
                     self.rounds.remove(r);
                     self.state.unsent.remove(r);
                     self.asked.remove(r);
+                    self.message_windows.retain(|w| w.root != *r);
                 }
                 let kept = v.get("your_files_kept").and_then(Value::as_bool).unwrap_or(false);
                 self.toast(tr(if kept { "Deleted. Your own files are still in the folder." } else { "Deleted." }), false);

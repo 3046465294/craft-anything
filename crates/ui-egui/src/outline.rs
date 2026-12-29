@@ -1,4 +1,4 @@
-//! The outline of a project's conversation (R2.14, Advanced mode): the side panel's third tab.
+//! The outline of a project's conversation (R2.14, Advanced mode): one of the side panel's tabs.
 //!
 //! It lists the conversation oldest first, one row per message (who said it, its first line, when),
 //! the work between two messages folded into one quiet row ("Work: 12 steps"), and each check,

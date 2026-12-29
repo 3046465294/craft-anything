@@ -5405,9 +5405,16 @@ fn the_build_details_box_keeps_its_height_wraps_and_opens_in_its_own_window() {
     h.run_steps(4);
 
     // Its own window, here inside the app (tests have one window), until it's closed.
-    h.get_by_label("Open in its own window").hover();
+    // The box's own button, under its pinned line: the messages above it have one each too.
+    let own = |h: &Harness<'static, CraftApp>| {
+        let grip = h.get_by_label("Drag to change the height").rect().top();
+        h.query_all_by_label("Open in its own window").map(|n| n.rect()).filter(|r| r.top() < grip).max_by(|a, b| a.top().total_cmp(&b.top())).unwrap()
+    };
+    h.hover_at(own(&h).center());
     h.run_steps(1);
-    h.get_by_label("Open in its own window").click();
+    let at = own(&h).center();
+    h.drag_at(at);
+    h.drop_at(at);
     h.run_steps(3);
     assert_eq!(h.state().activity_windows.len(), 1);
     let window = h.get_by_label("Alpha: build activity").rect();
@@ -10176,16 +10183,16 @@ mod outline_and_stars {
         stars::read(&ws.root).unwrap().into_iter().map(|s| s.id).collect()
     }
 
-    /// Simple mode is as before: no Outline tab, no star on any message, and Show the outline says
-    /// it is Advanced mode's instead of doing nothing.
+    /// Simple mode has no Outline tab, and Show the outline says it is Advanced mode's instead of
+    /// doing nothing. Its messages can be starred, and the Starred tab lists them.
     #[test]
-    fn simple_mode_has_no_outline_tab_and_no_stars() {
+    fn simple_mode_has_no_outline_tab_but_has_stars_and_their_tab() {
         let (_d, ws) = project();
         let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
         assert!(h.query_by_role_and_label(Role::Tab, "Overview").is_some(), "the side panel is there");
         assert!(h.query_by_role_and_label(Role::Tab, "Outline").is_none(), "no Outline tab");
-        assert!(tab_words(&h, &["Overview", "Checks"]).iter().all(Option::is_some), "the two tabs keep their words");
-        assert!(h.query_by_role_and_label(Role::Button, "Star").is_none(), "no star buttons");
+        assert!(tab_words(&h, &["Overview", "Checks", "Starred"]).iter().all(Option::is_some), "the tabs keep their words");
+        assert!(h.query_all_by_role_and_label(Role::Button, "Star").next().is_some(), "its messages can be starred");
         // Ctrl+K, Ctrl+3.
         let m = Modifiers::COMMAND;
         h.event(Event::ModifiersChanged(m));
@@ -10223,14 +10230,14 @@ mod outline_and_stars {
             .collect()
     }
 
-    /// Advanced mode has a third tab, which fits beside the other two at the panel's narrowest and
-    /// at 200%, and the outline's filters fit in the panel too. At the panel's usual width the
-    /// tabs keep their words; however narrow, all three take the same form and nothing spills.
+    /// Advanced mode has the outline's tab too, which fits beside the others at the panel's
+    /// narrowest and at 200%, and the outline's filters fit in the panel too. At the panel's usual
+    /// width the tabs keep their words; however narrow, all take the same form and nothing spills.
     #[test]
     fn the_outline_tab_fits_the_narrowest_panel() {
         use craft_anything_ui_egui::panes::{self, Pane};
         let (_d, ws) = project();
-        let names = ["Overview", "Checks", "Outline"];
+        let names = ["Overview", "Checks", "Outline", "Starred"];
         for (size, zoom, width) in
             [((1280.0, 820.0), 1.0, None), ((1280.0, 820.0), 1.0, Some(260.0)), ((760.0, 520.0), 1.0, Some(260.0)), ((1280.0, 820.0), 2.0, Some(260.0))]
         {
@@ -10256,8 +10263,8 @@ mod outline_and_stars {
             let list = h.get_by_role(Role::TabList).rect();
             assert!(list.right() <= h.ctx.content_rect().right() + 0.5, "the tabs are cut off, {case}");
             let tab = |label: &str| h.get_by_role_and_label(Role::Tab, label).rect();
-            assert!(tab("Overview").right() <= tab("Checks").left() + 0.5 && tab("Checks").right() <= tab("Outline").left() + 0.5, "side by side, {case}");
-            assert!(tab("Outline").right() <= list.right() + 0.5, "the last tab is inside the row, {case}");
+            assert!(names.windows(2).all(|two| tab(two[0]).right() <= tab(two[1]).left() + 0.5), "side by side, {case}");
+            assert!(tab("Starred").right() <= list.right() + 0.5, "the last tab is inside the row, {case}");
             outline_tab(&mut h);
             for name in ["You", "Checks", "Problems", "Needs you", "Starred"] {
                 let r = h.get_by_role_and_label(Role::Button, name).rect();
@@ -10405,6 +10412,254 @@ mod outline_and_stars {
         let saved = feed::load(&ws);
         let starred = saved.entries().find(|e| e.id.number() == Some(starred_ids(&ws)[0])).map(|e| e.item.clone());
         assert!(matches!(starred, Some(FeedItem::User(u)) if u.text() == words), "the one the keyboard was in");
+    }
+
+    const ACTIONS: [&str; 3] = ["Copy the message", "Open in its own window", "Star"];
+
+    /// Where the message that says `words` is, in the conversation.
+    fn message(h: &Harness<'static, CraftApp>, words: &str) -> egui::Rect {
+        let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+        h.query_all_by(|n| n.role() == Role::Label && (n.value().as_deref() == Some(words) || n.label().as_deref() == Some(words)))
+            .map(|n| n.rect())
+            .find(|r| feed.contains(r.center()))
+            .expect("the message is in the conversation")
+    }
+
+    /// A message's own `action` button: the one level with it, in the conversation.
+    fn action<'a>(h: &'a Harness<'static, CraftApp>, words: &str, action: &'a str) -> egui_kittest::Node<'a> {
+        let at = message(h, words);
+        let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+        h.query_all_by_role_and_label(Role::Button, action)
+            .filter(move |n| feed.contains(n.rect().center()))
+            .min_by(|a, b| (a.rect().top() - at.top()).abs().total_cmp(&(b.rect().top() - at.top()).abs()))
+            .expect("the message has the action")
+    }
+
+    /// Whether anything is painted inside `rect`.
+    fn painted(h: &Harness<'static, CraftApp>, rect: egui::Rect) -> bool {
+        h.output().shapes.iter().any(|s| {
+            let r = s.shape.visual_bounding_rect();
+            r.is_positive() && rect.expand(1.0).contains_rect(r)
+        })
+    }
+
+    fn starred_tab(h: &mut Harness<'static, CraftApp>) {
+        h.get_by_role_and_label(Role::Tab, "Starred").click();
+        h.run_steps(SETTLE);
+    }
+
+    fn row_starting(h: &Harness<'static, CraftApp>, start: &str) -> egui::Rect {
+        h.get_by(|n| n.role() == Role::ListItem && n.label().is_some_and(|l| l.starts_with(start))).rect()
+    }
+
+    /// In Simple mode too, Tab goes through every action of the person's and the builder's
+    /// messages. They show under the pointer or with the keyboard in them, together, and showing
+    /// them moves nothing.
+    #[test]
+    fn a_messages_actions_are_reached_by_tab_and_show_under_the_pointer_in_simple_mode() {
+        let (_d, ws) = project();
+        let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
+        for words in [format!("Request {}", PAIRS - 1), format!("Reply {}.", PAIRS - 1)] {
+            h.hover_at(egui::pos2(2.0, 2.0));
+            h.ctx.memory_mut(|m| m.stop_text_input());
+            h.run_steps(SETTLE);
+            let shown = |h: &Harness<'static, CraftApp>| ACTIONS.map(|a| painted(h, action(h, &words, a).rect()));
+            assert_eq!(shown(&h), [false; 3], "{words}: at rest");
+            let at = message(&h, &words);
+            h.hover_at(at.center());
+            h.run_steps(3);
+            assert_eq!(shown(&h), [true; 3], "{words}: under the pointer");
+            assert_eq!(message(&h, &words), at, "{words}: nothing moved");
+            h.hover_at(egui::pos2(2.0, 2.0));
+            action(&h, &words, ACTIONS[0]).focus();
+            h.run_steps(3);
+            for (i, a) in ACTIONS.iter().enumerate() {
+                if i > 0 {
+                    h.key_press(Key::Tab);
+                    h.run_steps(2);
+                }
+                assert!(action(&h, &words, a).is_focused(), "{words}: Tab reaches {a}");
+                assert_eq!(shown(&h), [true; 3], "{words}: with the keyboard on {a}");
+            }
+        }
+    }
+
+    /// Starred messages are listed under Starred in the conversation's order; taking a star off
+    /// there takes its row away and the keyboard goes to the row that is left, then to the tab.
+    #[test]
+    fn starring_from_a_message_lists_it_under_starred_and_unstarring_removes_it() {
+        let (_d, ws) = project();
+        let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
+        starred_tab(&mut h);
+        h.get_by_label("No starred messages yet.");
+        let (request, reply) = (format!("Request {}", PAIRS - 1), format!("Reply {}.", PAIRS - 1));
+        for (i, words) in [&reply, &request].into_iter().enumerate() {
+            star_of(&h, words).click();
+            assert!(wait(&mut h, |_| starred_ids(&ws).len() == i + 1), "{words} is starred");
+            h.run_steps(SETTLE);
+        }
+        let listed = rows(&h);
+        assert!(listed.len() == 2 && listed[0].contains(&request) && listed[1].contains(&reply), "in the conversation's order: {listed:?}");
+        for (i, left) in [1, 0].into_iter().enumerate() {
+            let row = h.get_all_by_role(Role::ListItem).next().unwrap().rect();
+            h.get_all_by_role_and_label(Role::Button, "Star").find(|n| row.contains_rect(n.rect())).expect("the row's star").click();
+            assert!(wait(&mut h, |_| starred_ids(&ws).len() == left), "star {i} came off");
+            h.run_steps(SETTLE);
+            assert_eq!(rows(&h).len(), left);
+            let focused = h.query_all_by(|n| n.is_focused()).map(|n| n.accesskit_node().role()).next();
+            assert_eq!(focused, Some(if left > 0 { Role::ListItem } else { Role::Tab }), "the keyboard has somewhere to be, {left} left");
+        }
+        h.get_by_label("No starred messages yet.");
+    }
+
+    /// Choosing a row under Starred brings its message into view and moves the keyboard to it.
+    #[test]
+    fn choosing_a_starred_row_goes_to_its_message_with_the_keyboard() {
+        let (_d, ws) = project();
+        let first = feed::load(&ws).entries().next().and_then(|e| e.id.number()).unwrap();
+        stars::add(&ws, first).unwrap();
+        let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
+        starred_tab(&mut h);
+        let at = row_starting(&h, "You: Make a notes app").center_bottom() - egui::vec2(0.0, 6.0);
+        h.hover_at(at);
+        h.drag_at(at);
+        h.drop_at(at);
+        h.run_steps(SETTLE);
+        let now = h.get_by(|n| n.is_focused());
+        let now = now.accesskit_node();
+        assert_eq!(now.role(), Role::Article, "the keyboard is on the message");
+        assert!(now.label().is_some_and(|l| l.starts_with("You: Make a notes app")));
+        assert!(message(&h, "Make a notes app").is_positive(), "and it is in view");
+    }
+
+    /// A message's own window has all of it, also what the conversation folds away; opening it
+    /// again keeps one window; Esc closes it and the keyboard goes back. When the message is gone,
+    /// the window says so instead of showing other words.
+    #[test]
+    fn a_message_opens_whole_in_one_window_of_its_own_and_esc_closes_it() {
+        const LAST: &str = "The very last line of a long answer.";
+        const START: &str = "It starts here.";
+        let (_d, ws) = project();
+        let mut f = feed::load_for_write(&ws);
+        let middle: String = (0..40).map(|i| format!("Line {i} of it.\n\n")).collect();
+        f.push(FeedItem::Agent { text: format!("{START}\n\n{middle}{LAST}"), streaming: false });
+        f.push(FeedItem::User(UserItem::Text("Try again".into())));
+        feed::save(&ws.root, &mut f).unwrap();
+        let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
+        let id = feed::load(&ws).entries().rfind(|e| matches!(e.item, FeedItem::Agent { .. })).map(|e| e.id).unwrap();
+        let root = ws.root.clone();
+        h.state_mut().outline.goto = Some((root, id));
+        h.run_steps(SETTLE);
+        let whole = |h: &Harness<'static, CraftApp>| {
+            let (mut starts, mut ends) = (0, 0);
+            for n in h.query_all_by(|n| n.role() == Role::Label) {
+                let said = n.accesskit_node().value().or_else(|| n.accesskit_node().label()).unwrap_or_default();
+                starts += usize::from(said.contains(START));
+                ends += usize::from(said.contains(LAST));
+            }
+            (starts, ends)
+        };
+        let before = whole(&h);
+        for time in ["opened", "opened again"] {
+            action(&h, START, "Open in its own window").focus();
+            h.run_steps(2);
+            h.key_press(Key::Enter);
+            h.run_steps(SETTLE);
+            assert_eq!(h.state().message_windows.len(), 1, "{time}: one window");
+            let title = h.query_all_by_label_contains(" · Notes").count();
+            assert_eq!(title, 1, "{time}: titled with who said it and the project");
+            let close = h.get_by_label("Close this window").rect();
+            assert!(h.ctx.content_rect().contains_rect(close), "{time}: its close button is in view");
+            assert!(whole(&h).0 > before.0, "{time}: it shows the message");
+            // Its end, scrolled to with the keyboard's bar.
+            assert!(whole(&h).1 > before.1, "{time}: and all of it, before {before:?}, now {:?}", whole(&h));
+        }
+        h.key_press(Key::Escape);
+        h.run_steps(SETTLE);
+        assert!(h.state().message_windows.is_empty(), "Esc closes it");
+        assert!(action(&h, START, "Open in its own window").is_focused(), "the keyboard is back where it was");
+        h.key_press(Key::Enter);
+        h.run_steps(SETTLE);
+        h.state_mut().state.feed.clear();
+        h.run_steps(2);
+        h.get_by_label("This message is no longer in the conversation.");
+        assert_eq!(whole(&h), (0, 0), "no stale words");
+    }
+
+    /// The commands act on the message the keyboard is in, and say so when it is in none.
+    #[test]
+    fn copy_and_open_are_commands_that_act_on_the_focused_message() {
+        let (_d, ws) = project();
+        let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
+        fn run(h: &mut Harness<'static, CraftApp>, command: &str) -> bool {
+            let m = Modifiers::COMMAND;
+            h.event(Event::ModifiersChanged(m));
+            for pressed in [true, false] {
+                h.event(Event::Key { key: Key::K, physical_key: None, pressed, repeat: false, modifiers: m });
+            }
+            h.event(Event::ModifiersChanged(Modifiers::NONE));
+            h.run_steps(4);
+            assert!(h.state().state.palette.open);
+            h.state_mut().state.palette.query = command.into();
+            h.run_steps(3);
+            // Straight into the frame: a key press is two frames, and only the last one's output is kept.
+            h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            let mut copied = false;
+            for _ in 0..4 {
+                h.run_steps(1);
+                copied |=
+                    h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if *t == format!("Reply {}.", PAIRS - 1)));
+            }
+            copied
+        }
+        assert!(!run(&mut h, "Copy this message"));
+        assert!(h.query_by_label_contains("Move the keyboard to a message first").is_some(), "in none, it says how");
+        let words = format!("Reply {}.", PAIRS - 1);
+        star_of(&h, &words).focus();
+        h.run_steps(2);
+        assert!(run(&mut h, "Copy this message"), "its words are copied");
+        star_of(&h, &words).focus();
+        h.run_steps(2);
+        run(&mut h, "Open this message in its own window");
+        assert_eq!(h.state().message_windows.len(), 1);
+        h.get_by_label_contains(" · Notes");
+    }
+
+    /// In the smallest window and at 200% a message's actions stay clear of its words, of each
+    /// other and of the feed's edges: beside it, or on the line over it.
+    #[test]
+    fn a_messages_actions_never_cover_its_words() {
+        let long = "word ".repeat(60);
+        let long = long.trim();
+        for (size, zoom) in [((1280.0, 820.0), 1.0), ((760.0, 520.0), 1.0), ((1280.0, 820.0), 2.0), ((760.0, 520.0), 2.0)] {
+            for mine in [true, false] {
+                let (_d, ws) = project();
+                let mut f = feed::load_for_write(&ws);
+                f.push(if mine { FeedItem::User(UserItem::Text(long.into())) } else { FeedItem::Agent { text: long.into(), streaming: false } });
+                feed::save(&ws.root, &mut f).unwrap();
+                let mut h = open(&ws, Mode::Beginner, egui::vec2(size.0, size.1));
+                h.ctx.set_zoom_factor(zoom);
+                h.run_steps(SETTLE);
+                let case = format!("{size:?} at {zoom}x, {}", if mine { "the person's" } else { "the builder's" });
+                let words = h
+                    .query_all_by(|n| n.role() == Role::Label && (n.value().as_deref() == Some(long) || n.label().as_deref() == Some(long)))
+                    .map(|n| n.rect())
+                    .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                    .expect("the message");
+                let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+                let buttons = ACTIONS.map(|a| {
+                    h.query_all_by_role_and_label(Role::Button, a)
+                        .map(|n| n.rect())
+                        .min_by(|a, b| (a.top() - words.top()).abs().total_cmp(&(b.top() - words.top()).abs()))
+                        .expect("the action")
+                });
+                for (a, b) in ACTIONS.iter().zip(buttons) {
+                    assert!(!b.shrink(0.5).intersects(words), "{case}: {a} at {b:?} covers {words:?}");
+                    assert!(b.left() >= feed.left() - 0.5 && b.right() <= feed.right() + 0.5, "{case}: {a} at {b:?} is outside {feed:?}");
+                }
+                assert!(buttons.windows(2).all(|two| two[0].right() <= two[1].left() + 0.5), "{case}: the actions overlap: {buttons:?}");
+            }
+        }
     }
 }
 

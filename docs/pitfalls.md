@@ -2007,3 +2007,9 @@ one is narrower than a long one.
 colour, which is made to be close to its surface: 2:1 on the dark bar and about 1:1 on the light
 one. A control's shape uses a token that is checked at 3:1 (`field_border`, `accent`), and the test
 checks it on the surface it is drawn on, in every state and both themes.
+
+**Giving the keyboard to a widget drawn later in the same frame as a click.** egui takes the focus
+from a widget when a click lands elsewhere, as that widget is drawn. Taking a star off a row gave
+the keyboard to the next row, which was drawn after it and gave it up at once, so nothing had it.
+Remember where it goes and call `request_focus` once everything that could give it up is drawn,
+and test it with the pointer, not only the keyboard.
