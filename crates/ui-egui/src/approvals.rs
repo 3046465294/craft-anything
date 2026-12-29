@@ -152,25 +152,31 @@ pub(crate) fn menu(anchor: &egui::Response, chosen: &BTreeMap<ActionKind, Approv
     let mut picked = None;
     let popup = egui::Popup::from_response(anchor).id(menu_id()).open_memory(toggle.then_some(egui::SetOpenCommand::Toggle));
     popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        egui::Grid::new("approvals").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            for row in ACTION_KINDS {
-                ui.label(RichText::new(tr(label(row.kind))).size(theme::SMALL));
-                let now = chosen.get(&row.kind).copied();
-                let sel = CHOICES.iter().position(|(_, c)| *c == now).unwrap_or(0);
-                // Keep the row's controls keyed to its action.
-                ui.push_id(row.name, |ui| {
-                    if let Some(c) = widgets::segmented(ui, &names, sel, theme::ControlSize::Small).and_then(|i| CHOICES.get(i)) {
-                        picked = Some((row.kind, c.1));
-                    }
-                });
-                ui.end_row();
-            }
-        });
-        ui.add_space(theme::space::XS);
-        let note = tr("Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.");
-        ui.add(egui::Label::new(RichText::new(note).size(theme::SMALL).line_height(Some(theme::leading(theme::SMALL))).color(t.text_faint)).wrap());
+        // A form, not a list of menu rows: it gets a form's room from the popup's edge.
+        egui::Frame::new().inner_margin(theme::pad::TIGHT).show(ui, |ui| menu_rows(ui, chosen, &names, &mut picked, &t));
     });
     picked
+}
+
+/// The menu's rows: each kind of action with its choice, then what Default means.
+fn menu_rows(ui: &mut egui::Ui, chosen: &BTreeMap<ActionKind, Approval>, names: &[&str], picked: &mut Option<(ActionKind, Option<Approval>)>, t: &Tokens) {
+    egui::Grid::new("approvals").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        for row in ACTION_KINDS {
+            ui.label(RichText::new(tr(label(row.kind))).size(theme::SMALL));
+            let now = chosen.get(&row.kind).copied();
+            let sel = CHOICES.iter().position(|(_, c)| *c == now).unwrap_or(0);
+            // Keep the row's controls keyed to its action.
+            ui.push_id(row.name, |ui| {
+                if let Some(c) = widgets::segmented(ui, names, sel, theme::ControlSize::Small).and_then(|i| CHOICES.get(i)) {
+                    *picked = Some((row.kind, c.1));
+                }
+            });
+            ui.end_row();
+        }
+    });
+    ui.add_space(theme::space::XS);
+    let note = tr("Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.");
+    ui.add(egui::Label::new(RichText::new(note).size(theme::SMALL).line_height(Some(theme::leading(theme::SMALL))).color(t.text_faint)).wrap());
 }
 
 #[cfg(test)]
