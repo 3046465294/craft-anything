@@ -726,7 +726,7 @@ Every round spends the person's money or quota. One that can't do anything shoul
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
 - [x] #2436 (point 1): the person can have the builder's next turn start a new conversation (the
-      project page's "Start a new builder conversation", `rebuild_conversation_restart` in the CLI
+      project's More menu's "Start a new builder conversation", `rebuild_conversation_restart` in the CLI
       and over MCP), since a long one is sent again on every turn (44.6M input tokens in one round,
       3.6-5.4M per round with a new conversation each time). A person-owned `fresh_conversation` in
       craft.json; the next run gives the agent no resume id and sends the brief with what the
@@ -3290,6 +3290,17 @@ branch and merged into that one after review and green checks.
       few points: the tab's target is centred on the panel's edge, half in the panel's empty inset,
       and where the panel is folded in a small window the page leaves its bars room beside the
       tab; the page's width at ordinary sizes is as it was — branch `bugfix/r2.14-ship-blockers`
+- [x] An approval in "Needs you" keeps its choices in view: what it asks scrolls above its risk and
+      the three choices, by pointer or with the arrow keys from its title or Details; the smallest
+      window at 200% shows the request, a line of what it asks and every choice, with the prompt
+      box on one row while something waits (it showed an empty sliver) — branch
+      `bugfix/r2.14-ship-blockers`
+- [x] "Start a new builder conversation" is in the project bar's More menu and is a registered
+      command ("New conversation for this project"), no longer a row of the side panel — branch
+      `bugfix/r2.14-ship-blockers`
+- [x] The workbench's console keeps to its own width (its dividing line ran into the side panel,
+      and its hide button lay over the Log tab in the smallest window), and the Clean room
+      switch's track is 3:1 on the bar in both themes — branch `bugfix/r2.14-ship-blockers`
 - [ ] Try the whole redesign in the running app on Windows, macOS and Linux and with a screen
       reader, and the change list, next requests and sample requests with a real builder: so
       far it has only tests and rendered pictures
