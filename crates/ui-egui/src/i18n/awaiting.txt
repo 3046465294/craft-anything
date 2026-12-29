@@ -260,4 +260,3 @@ Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are foun
 Show {n} more
 Show fewer
 It ran and finished.
-It ran and finished. It said:
