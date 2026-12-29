@@ -199,12 +199,11 @@ impl CraftApp {
         } else {
             BuildEnd::Stopped
         };
-        // What "Needs you" shows for the open project; another project's waiting requests on disk.
-        let needs_person = if self.workspace.as_ref().is_some_and(|w| w.root == root) {
-            !crate::needs_you::pending(&self.state.feed).is_empty()
-        } else {
-            Workspace::open(root).is_ok_and(|ws| !craft_anything_engine::inbox::Inbox::new(ws.inbox_dir()).pending().is_empty())
-        };
+        // What "Needs you" shows for the open project, and any project's waiting requests on disk:
+        // the open one's feed is empty while its conversation is still being read.
+        let shown = self.workspace.as_ref().is_some_and(|w| w.root == root) && !crate::needs_you::pending(&self.state.feed).is_empty();
+        let needs_person =
+            shown || Workspace::open(root).is_ok_and(|ws| !craft_anything_engine::inbox::Inbox::new(ws.inbox_dir()).pending().is_empty());
         self.follow_ups.forget(root);
         // Only the person's own start by themselves; one an AI added waits for their "Send now".
         let list = items(self, root);
@@ -244,6 +243,16 @@ impl CraftApp {
         }
     }
 
+    /// What is typed in `root`'s prompt box: the one on screen, or what waits there until that
+    /// project is opened again (`state.unsent`).
+    fn typed_for(&mut self, root: &Path) -> &mut String {
+        if self.workspace.as_ref().is_some_and(|w| w.root == root) {
+            &mut self.state.project_input
+        } else {
+            &mut self.state.unsent.entry(root.to_path_buf()).or_default().0
+        }
+    }
+
     /// A follow-up tool finished.
     pub(crate) fn follow_up_done(&mut self, job: u64, params: &Value, result: Result<Value, ToolError>) {
         let Some((root, purpose)) = self.follow_ups.jobs.remove(&job) else {
@@ -279,11 +288,9 @@ impl CraftApp {
                 }
             }
             (Purpose::Add { text }, Err(e)) => {
-                // Back in the box, before anything typed since.
-                if self.workspace.as_ref().is_some_and(|w| w.root == root) {
-                    let input = &mut self.state.project_input;
-                    *input = if input.trim().is_empty() { text } else { format!("{text}\n{input}") };
-                }
+                // Back in its project's box, before anything typed since.
+                let input = self.typed_for(&root);
+                *input = if input.trim().is_empty() { text } else { format!("{text}\n{input}") };
                 let lead = tr("It wasn't queued.");
                 self.toast(format!("{lead} {}", e.for_people()), true);
             }
@@ -291,8 +298,9 @@ impl CraftApp {
             (Purpose::Edit { .. }, Ok(_)) => crate::keys::say(self, tr("Back in the prompt box, off the queue.")),
             (Purpose::Edit { text }, Err(e)) => {
                 // Still on the list: the copy in the box goes, so it isn't sent twice.
-                if self.workspace.as_ref().is_some_and(|w| w.root == root) && self.state.project_input.trim() == text.trim() {
-                    self.state.project_input.clear();
+                let input = self.typed_for(&root);
+                if input.trim() == text.trim() {
+                    input.clear();
                 }
                 self.toast(e.for_people(), true);
             }
@@ -316,8 +324,8 @@ impl CraftApp {
     }
 
     /// Start a request taken off `root`'s list as the person's next request: the open project's
-    /// through the prompt box's own path, another's in the background as its notes are. One that
-    /// didn't start goes back in front.
+    /// into its feed (`start_queued`), another's in the background as its notes are. One that
+    /// didn't start goes back in front, and leaves nothing in the feed.
     fn start_follow_up(&mut self, root: &Path, item: FollowUp, automatic: bool, untold: bool) {
         // Something started there meanwhile (the person sent a message): it runs after that one.
         // Otherwise it started if the project is now building, or waiting for a free build slot
@@ -326,8 +334,7 @@ impl CraftApp {
             false
         } else if self.workspace.as_ref().is_some_and(|w| w.root == root) {
             crate::try_next::put_away(self, root);
-            self.deliver(root.to_path_buf(), item.text.clone(), Vec::new(), Ok(Vec::new()));
-            self.runs.is_busy(root)
+            self.start_queued(&item.text, automatic)
         } else {
             self.start_follow_up_elsewhere(root, &item.text)
         };
@@ -362,12 +369,15 @@ impl CraftApp {
     /// Start a waiting request on a project that isn't open, as its builder's notes are.
     fn start_follow_up_elsewhere(&mut self, root: &Path, text: &str) -> bool {
         let Ok(ws) = Workspace::open(root) else { return false };
-        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return false };
+        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else {
+            self.toast(crate::project::no_builder(), true);
+            return false;
+        };
         let opts = self.run_options(Some(backend), Some(text.to_string()), Some(text.to_string()), Vec::new());
         match self.launch(ws, opts) {
             Ok(_) => true,
             Err(e) => {
-                self.toast(e.message, true);
+                self.toast(e.for_people(), true);
                 false
             }
         }

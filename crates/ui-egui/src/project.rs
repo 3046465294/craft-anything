@@ -303,15 +303,63 @@ impl CraftApp {
         self.start_run_with(ws, opts);
     }
 
+    /// Start a run the person asked for: their project comes on screen, and a refused start is a
+    /// card in its feed.
     fn start_run_with(&mut self, ws: Workspace, opts: RunOptions) {
         self.preview = None;
         self.state.screen = Screen::Project;
+        if let Err(e) = self.begin_run(ws, opts) {
+            self.show_start_refused(e);
+        }
+    }
+
+    /// The open project's start was refused, on a card in its feed.
+    fn show_start_refused(&mut self, e: craft_anything_engine::evidence::ToolError) {
+        if let Some(ws) = &self.workspace {
+            self.start_refused.insert(ws.root.clone());
+        }
+        // Only shown: this start never ran, so nothing saves it.
+        let end = self.state.feed.len();
+        self.state.feed.show(end, "start-refused", FeedItem::Error { message: e.message, remediation: e.remediation, log: None });
+    }
+
+    /// Start one of the open project's queued requests (`crate::follow_ups`) as its next request.
+    /// Its words join the feed only if the start is accepted; if not, why is said in a notice and
+    /// the caller keeps the request. One that starts by itself (`automatic`) opens no dialog and
+    /// leaves the screen as it is: the person may be typing somewhere else.
+    pub(crate) fn start_queued(&mut self, text: &str, automatic: bool) -> bool {
+        let Some(ws) = self.workspace.clone() else { return false };
+        let ws = Workspace::open(&ws.root).unwrap_or(ws);
+        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else {
+            if automatic {
+                self.toast(no_builder(), true);
+            } else {
+                self.need_builder(false);
+            }
+            return false;
+        };
+        let opts = self.run_options(Some(backend), Some(text.to_string()), Some(text.to_string()), Vec::new());
+        let at = self.state.feed.len();
+        self.state.feed.push(FeedItem::User(UserItem::new(text.to_string(), Vec::new())));
+        match self.begin_run(ws, opts) {
+            Ok(()) => true,
+            Err(e) => {
+                self.state.feed.remove(at);
+                self.toast(e.for_people(), true);
+                false
+            }
+        }
+    }
+
+    /// Start a run on the open project, or queue it, and show which. The screen stays as it is.
+    fn begin_run(&mut self, ws: Workspace, opts: RunOptions) -> Result<(), craft_anything_engine::evidence::ToolError> {
         let started = self.launch(ws.clone(), opts);
-        let began = matches!(started, Ok(Started::Running | Started::Queued { .. }));
-        match started {
+        let began = started.is_ok();
+        let refused = match started {
             Ok(Started::Running) => {
                 self.start_refused.remove(&ws.root);
                 self.conversation_jobs.queued.remove(&ws.root);
+                Ok(())
             }
             Ok(Started::Queued { .. }) => {
                 self.start_refused.remove(&ws.root);
@@ -321,14 +369,10 @@ impl CraftApp {
                 } else {
                     self.toast(tr("Another build is working, so this one waits its turn."), false);
                 }
+                Ok(())
             }
-            Err(e) => {
-                self.start_refused.insert(ws.root.clone());
-                // Only shown: this start never ran, so nothing saves it.
-                let end = self.state.feed.len();
-                self.state.feed.show(end, "start-refused", FeedItem::Error { message: e.message, remediation: e.remediation, log: None });
-            }
-        }
+            Err(e) => Err(e),
+        };
         self.workspace = Some(ws);
         if self.conversation_jobs.reading.is_some()
             && began
@@ -340,6 +384,7 @@ impl CraftApp {
             self.read_conversation(&ws);
         }
         self.refresh_projects();
+        refused
     }
 
     /// Show a project: a building one's conversation comes from its run, any other's from what
@@ -456,6 +501,8 @@ impl CraftApp {
             Stopped::Unqueued => {
                 self.conversation_jobs.queued.remove(&root);
                 apply(&mut self.state.feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true });
+                // It never ran, so no end of it comes: what is queued after it waits as after a pause.
+                self.after_build(&root, false, true);
             }
             Stopped::Stopping => {
                 self.pausing.insert(root);
@@ -821,7 +868,7 @@ impl CraftApp {
                         }
                     }
                     self.state.feed.push(FeedItem::User(UserItem::new(shown.clone(), pictures.clone())));
-                    self.resume_with_notes(Some(message), Some(shown), pictures, carried_notes);
+                    self.resume_with_notes(message, shown, pictures, carried_notes);
                 }
             } else if !left.is_empty() {
                 // Another project's notes start its next run in the background.
@@ -3735,16 +3782,30 @@ impl CraftApp {
     /// Start another run on the open project: with a message (already shown in the app's feed;
     /// `shown` puts it in the saved one, with `pictures`), or none to try again.
     fn resume(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>) {
-        self.resume_with_notes(message, shown, pictures, Vec::new());
-    }
-
-    fn resume_with_notes(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>, carried_notes: Vec<rebuild::notes::Carried>) {
         let Some(ws) = self.workspace.clone() else { return };
         let ws = Workspace::open(&ws.root).unwrap_or(ws);
         let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
-        let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), message, shown, pictures) };
+        let opts = self.run_options(Some(backend), message, shown, pictures);
         self.start_run_with(ws, opts);
     }
+
+    /// Start the open project's next run with the notes its builder didn't get to (already in the
+    /// feed). It starts by itself, so it opens no dialog and leaves the screen as it is.
+    fn resume_with_notes(&mut self, message: String, shown: String, pictures: Vec<PathBuf>, carried_notes: Vec<rebuild::notes::Carried>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let ws = Workspace::open(&ws.root).unwrap_or(ws);
+        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.toast(no_builder(), true) };
+        let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
+        if let Err(e) = self.begin_run(ws, opts) {
+            self.toast(e.for_people(), true);
+            self.show_start_refused(e);
+        }
+    }
+}
+
+/// Why a start nobody pressed didn't happen, where one they pressed opens "Set up a builder".
+pub(crate) fn no_builder() -> String {
+    tr("It couldn't start: no builder is set up on this computer. Set one up in Settings.")
 }
 
 #[cfg(test)]
@@ -3820,6 +3881,132 @@ mod tests {
             app.poll_run();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// A project in `dir` whose build ended ready, with `queued` lined up after it.
+    fn ready_with_queued(dir: &Path, name: &str, queued: &[&str]) -> Workspace {
+        let mut ws = Workspace::create(dir, name, "A notes app", TargetRef::None).unwrap();
+        ws.set_status(Status::Ready, "Ready.").unwrap();
+        for text in queued {
+            craft_anything_engine::workspace::follow_ups::add(&ws.root, text).unwrap();
+        }
+        ws
+    }
+
+    /// Damages `ws`'s list, so no change to it can be saved.
+    fn damage_queue(ws: &Workspace) {
+        std::fs::create_dir_all(ws.inbox_dir()).unwrap();
+        std::fs::write(ws.root.join(craft_anything_engine::workspace::follow_ups::FOLLOW_UPS_FILE), "{").unwrap();
+    }
+
+    /// A queued request that starts by itself never moves the person off what they are doing: the
+    /// screen stays, and with nothing to build with no dialog opens. One that didn't start is held
+    /// on the list and leaves no message in the feed, however often it is tried.
+    #[test]
+    fn a_queued_request_starting_by_itself_leaves_the_screen_and_a_refused_one_no_message() {
+        use craft_anything_engine::workspace::follow_ups;
+        const NEXT: &str = "Add a dark theme";
+        let d = tempfile::tempdir().unwrap();
+        let ws = ready_with_queued(d.path(), "Alpha", &[NEXT]);
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(ws.clone());
+        settle_conversation(&mut app);
+        let sent = |app: &CraftApp| app.state.feed.iter().filter(|f| matches!(f, FeedItem::User(u) if u.text() == NEXT)).count();
+        app.state.screen = Screen::Home;
+        let builders = std::mem::take(&mut app.backends);
+        app.after_build(&ws.root, true, false);
+        settle(&mut app);
+        assert!(app.state.screen == Screen::Home && app.state.modal.is_none(), "nothing opens over what they do");
+        assert_eq!(crate::follow_ups::held(&app, &ws.root), Some(crate::follow_ups::Held::StartFailed));
+        assert_eq!(follow_ups::list(&ws.root).unwrap().len(), 1, "it waits");
+        let id = follow_ups::list(&ws.root).unwrap()[0].id;
+        app.send_follow_up_now(id);
+        settle(&mut app);
+        assert!(app.state.modal.is_some(), "pressed, it says what is missing");
+        assert_eq!((runs.started().len(), sent(&app)), (0, 0), "no message for a request that didn't start");
+        app.state.modal = None;
+        app.backends = builders;
+        app.after_build(&ws.root, true, false);
+        settle(&mut app);
+        assert_eq!((runs.started().len(), sent(&app)), (1, 1), "it starts, and is in the feed");
+        assert!(app.state.screen == Screen::Home, "and the screen stays");
+    }
+
+    /// Words that couldn't be queued go back to the prompt box of the project they were typed in,
+    /// also when another is open by then; words whose Edit failed leave that box, since they are
+    /// still queued.
+    #[test]
+    fn a_failed_queue_change_keeps_the_words_with_their_own_project() {
+        const NEXT: &str = "Add a dark theme";
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (ready_with_queued(d.path(), "Alpha", &[]), ready_with_queued(d.path(), "Beta", &[]));
+        let mut app = app_with_runs(&rebuild::StandIns::new());
+        let waiting = |app: &CraftApp| app.state.unsent.get(&a.root).map(|(text, _)| text.clone()).unwrap_or_default();
+        app.open_workspace(a.clone());
+        settle_conversation(&mut app);
+        app.resume(Some("Make notes".into()), Some("Make notes".into()), Vec::new());
+        damage_queue(&a);
+        app.state.project_input = NEXT.into();
+        app.queue_follow_up();
+        app.open_workspace(b.clone());
+        settle(&mut app);
+        assert_eq!(waiting(&app), NEXT, "kept for its project");
+        assert!(app.state.project_input.is_empty(), "not in the open one's box");
+        app.runs.stop_all();
+
+        std::fs::remove_file(a.root.join(craft_anything_engine::workspace::follow_ups::FOLLOW_UPS_FILE)).unwrap();
+        let queued = craft_anything_engine::workspace::follow_ups::add(&a.root, NEXT).unwrap();
+        app.open_workspace(a.clone());
+        app.state.project_input.clear();
+        crate::follow_ups::read(&mut app, &a.root).unwrap();
+        damage_queue(&a);
+        app.edit_follow_up(queued.id);
+        app.open_workspace(b);
+        assert_eq!(waiting(&app), NEXT);
+        settle(&mut app);
+        assert_eq!(waiting(&app), "", "still queued, so not in the box as well");
+    }
+
+    /// A question saved in the project holds its queue also while its conversation is still being
+    /// read, when the feed can't show it yet.
+    #[test]
+    fn a_question_on_disk_holds_the_queue_before_the_conversation_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = ready_with_queued(d.path(), "Alpha", &["Add a dark theme"]);
+        let mut app = app_with_runs(&rebuild::StandIns::new());
+        app.open_workspace(ws.clone());
+        settle_conversation(&mut app);
+        let question = craft_anything_engine::inbox::Request {
+            id: "q1".into(),
+            kind: craft_anything_engine::inbox::RequestKind::Question,
+            title: "Which colour should the header be?".into(),
+            detail: String::new(),
+            choices: vec!["Blue".into()],
+            allow_text: false,
+            action: None,
+            created_ms: 0,
+        };
+        std::fs::write(ws.inbox_dir().join("q1.request.json"), serde_json::to_vec(&question).unwrap()).unwrap();
+        assert!(!app.after_build(&ws.root, true, false));
+        assert_eq!(crate::follow_ups::held(&app, &ws.root), Some(crate::follow_ups::Held::Hold(craft_anything_engine::workspace::follow_ups::Hold::NeedsPerson)));
+    }
+
+    /// Pausing a run that was only waiting for a free build slot holds the queue as a pause does.
+    #[test]
+    fn pausing_a_run_that_waits_its_turn_says_the_queue_is_paused() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (ready_with_queued(d.path(), "Alpha", &["Add a dark theme"]), ready_with_queued(d.path(), "Beta", &[]));
+        let mut app = app_with_runs(&rebuild::StandIns::new());
+        for ws in [b, a.clone()] {
+            app.open_workspace(ws);
+            settle_conversation(&mut app);
+            app.resume(Some("Make notes".into()), Some("Make notes".into()), Vec::new());
+        }
+        assert!(app.queue_position().is_some(), "Alpha waits for Beta");
+        app.pause();
+        assert_eq!(crate::follow_ups::held(&app, &a.root), Some(crate::follow_ups::Held::Hold(craft_anything_engine::workspace::follow_ups::Hold::Paused)));
+        app.runs.stop_all();
     }
 
     #[test]
