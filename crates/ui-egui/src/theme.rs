@@ -229,7 +229,7 @@ impl Tokens {
                 card_border: Color32::from_rgb(0x34, 0x34, 0x36),
                 raised: Color32::from_rgb(0x2e, 0x2f, 0x31),
                 field: Color32::from_rgb(0x2a, 0x2b, 0x2e),
-                field_border: Color32::from_rgb(0x6c, 0x6c, 0x6c),
+                field_border: Color32::from_rgb(0x78, 0x78, 0x78),
                 hover: Color32::from_rgb(0x36, 0x37, 0x3a),
                 pressed: Color32::from_rgb(0x3f, 0x40, 0x43),
                 text: Color32::from_rgb(0xf2, 0xf1, 0xee),
@@ -265,7 +265,7 @@ impl Tokens {
                 card_border: Color32::from_rgb(0xce, 0xcd, 0xcb),
                 raised: Color32::from_rgb(0xe9, 0xe8, 0xe4),
                 field: Color32::WHITE,
-                field_border: Color32::from_rgb(0x86, 0x85, 0x85),
+                field_border: Color32::from_rgb(0x7b, 0x7a, 0x7a),
                 hover: Color32::from_rgb(0xe4, 0xe4, 0xe1),
                 pressed: Color32::from_rgb(0xdb, 0xda, 0xd8),
                 text: Color32::from_rgb(0x10, 0x10, 0x14),
@@ -767,15 +767,17 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.separator);
     w.noninteractive.fg_stroke = Stroke::new(1.0, t.text_dim);
     w.noninteractive.corner_radius = t.r_sm();
-    // Buttons and combo boxes are field-coloured boxes with a hairline edge.
-    // One edge for every control, ours and egui's: soft at rest, firmer under the pointer, the
-    // app colour while it's pressed or open.
+    // egui's own controls here are fields, number boxes, dropdowns and checkboxes (and the selected
+    // one of a row of `Button::selectable`; the others have no edge at rest): field-coloured boxes whose
+    // edge is what shows where they are, so it keeps 3:1 in every state (WCAG 1.4.11). The fill
+    // changes under the pointer, and the edge takes the app colour, in the shade that is read on
+    // a surface, while it's pressed, open or has the keyboard focus.
     for (wv, bg, weak, stroke) in [
-        (&mut w.inactive, t.field, t.field, t.card_border),
+        (&mut w.inactive, t.field, t.field, t.field_border),
         (&mut w.hovered, t.hover, t.hover, t.field_border),
-        (&mut w.active, t.pressed, t.pressed, t.accent),
+        (&mut w.active, t.pressed, t.pressed, t.accent_ink),
         // An open dropdown is edged in the app colour, like a field being typed in.
-        (&mut w.open, t.hover, t.hover, t.accent),
+        (&mut w.open, t.hover, t.hover, t.accent_ink),
     ] {
         wv.bg_fill = bg;
         wv.weak_bg_fill = weak;
@@ -814,6 +816,20 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
         s.spacing.tooltip_width = 320.0;
         s.interaction.tooltip_delay = 0.3;
     });
+}
+
+/// WCAG 2.x contrast ratio between two opaque colours.
+#[cfg(test)]
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let ch = |v: u8| {
+            let s = v as f32 / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 #[cfg(test)]
@@ -1301,19 +1317,6 @@ mod tests {
             assert_eq!(resolve("studio", system), ThemeKind::Studio);
             assert_eq!(resolve("studio-light", system), ThemeKind::StudioLight);
         }
-    }
-
-    /// WCAG 2.x contrast ratio between two opaque colours.
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let lum = |c: Color32| {
-            let ch = |v: u8| {
-                let s = v as f32 / 255.0;
-                if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
-        };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
 
     /// `c` (premultiplied, maybe see-through) drawn over the opaque `bg`, as the painter blends it.
