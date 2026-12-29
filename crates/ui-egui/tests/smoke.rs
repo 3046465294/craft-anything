@@ -1015,7 +1015,7 @@ fn a_project_page_keeps_the_warning_for_a_remote_builder_that_cannot_be_asked() 
     h.run_steps(2);
     assert!(
         h.query_by_label(
-            "Gemini CLI runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds. A build asks first whether to go on without it."
+            "Gemini CLI runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds. With no limit set, builds go on without asking. With a limit set, a build asks first whether to go on without this limit, or stops under Auto mode."
         )
         .is_some(),
         "an adapter with no remote billing check keeps the warning"
