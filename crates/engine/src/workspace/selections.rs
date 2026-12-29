@@ -126,9 +126,8 @@ pub fn parts<'a>(feed: &'a Feed, wanted: &HashSet<u64>) -> Vec<Part<'a>> {
 /// the limits.
 pub fn save(ws: &Workspace, name: &str, messages: &[u64], by: AddedBy) -> Result<Selection, ToolError> {
     let name = checked_name(name)?;
-    let (feed, whole) = conversation(ws);
-    let messages = checked_messages(&feed, messages)?;
-    change(&ws.root, whole.then_some(&feed), |saved| {
+    change(ws, |saved, feed| {
+        let messages = checked_messages(feed, messages)?;
         let theirs = saved.items.iter().filter(|s| s.added_by.is_person()).count();
         let ais = saved.items.len() - theirs;
         if by.is_person() && theirs >= MAX_SELECTIONS {
@@ -139,9 +138,15 @@ pub fn save(ws: &Workspace, name: &str, messages: &[u64], by: AddedBy) -> Result
             return Err(over(format!("{MAX_AI_SELECTIONS} selections an AI saved are already kept, the most a project keeps."))
                 .with_remediation("Remove one an AI saved first (added_by: agent)."));
         }
+        // Only a file that claims numbers near the limit runs out: one given twice would make the
+        // file unreadable.
         let last = saved.items.iter().map(|s| s.id).max().unwrap_or(0);
-        let id = saved.next_id.max(last.saturating_add(1)).max(1);
-        saved.next_id = id.saturating_add(1);
+        let next = last.checked_add(1).map(|after| saved.next_id.max(after)).and_then(|id| Some((id, id.checked_add(1)?)));
+        let Some((id, after)) = next else {
+            return Err(over(format!("{SELECTIONS_FILE} has no number left for another selection."))
+                .with_remediation(format!("Keep a copy of {SELECTIONS_FILE} and move it out of the project folder; the selections start again empty.")));
+        };
+        saved.next_id = after;
         let selection = Selection { id, name, messages, saved_ms: crate::inbox::now_ms(), added_by: by };
         saved.items.push(selection.clone());
         Ok(selection)
@@ -155,9 +160,8 @@ pub fn edit(ws: &Workspace, id: u32, name: Option<&str>, messages: Option<&[u64]
         return Err(ToolError::invalid("Nothing to change: no new name and no messages were given.").with_remediation("Pass a name, messages, or both."));
     }
     let name = name.map(checked_name).transpose()?;
-    let (feed, whole) = conversation(ws);
-    let messages = messages.map(|m| checked_messages(&feed, m)).transpose()?;
-    change(&ws.root, whole.then_some(&feed), |saved| {
+    change(ws, |saved, feed| {
+        let messages = messages.map(|m| checked_messages(feed, m)).transpose()?;
         let at = find(saved, id, by)?;
         let Some(selection) = saved.items.get_mut(at) else { return Err(missing(id)) };
         if let Some(name) = name {
@@ -177,8 +181,7 @@ pub fn edit(ws: &Workspace, id: u32, name: Option<&str>, messages: Option<&[u64]
 /// Remove selection `id` and return it. Its messages stay in the conversation. Refused to an AI for
 /// one of the person's.
 pub fn remove(ws: &Workspace, id: u32, by: AddedBy) -> Result<Selection, ToolError> {
-    let (feed, whole) = conversation(ws);
-    change(&ws.root, whole.then_some(&feed), |saved| {
+    change(ws, |saved, _| {
         let at = find(saved, id, by)?;
         Ok(saved.items.remove(at))
     })
@@ -248,22 +251,28 @@ fn checked_messages(feed: &Feed, asked: &[u64]) -> Result<Vec<u64>, ToolError> {
 }
 
 /// Read, change and write the selections under the lock, first dropping the messages no longer in
-/// `feed` (when the saved conversation was read whole). A file that can't be read, or one from a
-/// newer Craft Anything, is left as it is and nothing is changed.
-fn change<T>(root: &Path, feed: Option<&Feed>, f: impl FnOnce(&mut Saved) -> Result<T, ToolError>) -> Result<T, ToolError> {
+/// the conversation (when it was read whole). The conversation is read under the lock too: an older
+/// copy would lack a message another process has just added and saved in a selection, and it would
+/// go from there. A file that can't be read, or one from a newer Craft Anything, is left as it is
+/// and nothing is changed.
+fn change<T>(ws: &Workspace, f: impl FnOnce(&mut Saved, &Feed) -> Result<T, ToolError>) -> Result<T, ToolError> {
+    let root = &ws.root;
     if !root.is_dir() {
         return Err(ToolError::new(ErrorCode::FileError, "The project's folder isn't available, so its selections weren't changed."));
     }
+    #[cfg(test)]
+    super::stars::before_lock::run();
     let _one_at_a_time = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     let _held = super::hold_lock(root, SELECTIONS_LOCK, || {
         ToolError::new(ErrorCode::TimedOut, "Another window is changing this project's selections.")
             .with_remediation("Try again in a moment. Nothing was changed.")
     })?;
     let mut saved = load(root)?.unwrap_or(Saved { version: SELECTIONS_VERSION, next_id: 1, items: Vec::new() });
-    if let Some(feed) = feed {
-        saved.items = kept(std::mem::take(&mut saved.items), feed);
+    let (feed, whole) = conversation(ws);
+    if whole {
+        saved.items = kept(std::mem::take(&mut saved.items), &feed);
     }
-    let out = f(&mut saved)?;
+    let out = f(&mut saved, &feed)?;
     saved.version = SELECTIONS_VERSION;
     let json = serde_json::to_vec_pretty(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
     crate::project::write_atomic(&root.join(SELECTIONS_FILE), &json)?;
@@ -409,6 +418,32 @@ mod tests {
         assert_eq!(read(&ws.root).unwrap()[0].messages, [n[0]]);
     }
 
+    /// A message added and saved in a selection by another process while a change waits for the lock
+    /// stays in that selection.
+    #[test]
+    fn a_message_saved_just_before_the_lock_stays_in_its_selection() {
+        use crate::workspace::stars::before_lock;
+        type Change = fn(&Workspace, u32, u64);
+        let changes: [Change; 3] = [
+            |ws, _, n| drop(save(ws, "Another", &[n], ME).unwrap()),
+            |ws, id, _| drop(edit(ws, id, Some("Renamed"), None, ME).unwrap()),
+            |ws, id, _| drop(remove(ws, id, ME).unwrap()),
+        ];
+        for change in changes {
+            let (_d, ws, n) = project();
+            let mine = save(&ws, "Mine", &[n[0]], ME).unwrap();
+            let other = ws.clone();
+            before_lock::set(move || {
+                feed::append(&other, said("And a dark theme")).unwrap();
+                let new = feed::load(&other).entries().last().and_then(|e| e.id.number()).unwrap();
+                save(&other, "Just added", &[new], AI).unwrap();
+            });
+            change(&ws, mine.id, n[0]);
+            let kept = read(&ws.root).unwrap().into_iter().find(|s| s.name == "Just added").unwrap();
+            assert!(kept.messages.len() == 1 && !n.contains(&kept.messages[0]), "{kept:?}");
+        }
+    }
+
     #[test]
     fn an_ai_changes_only_its_own_and_the_persons_change_makes_it_theirs() {
         let (_d, ws, n) = project();
@@ -476,5 +511,24 @@ mod tests {
         }
         std::fs::write(&path, r#"{"version":2,"items":[]}"#).unwrap();
         assert_eq!(list(&ws).unwrap_err().code, ErrorCode::NotSupported, "a newer file says to update");
+    }
+
+    /// A file that claims the last number there is refuses another selection rather than give that
+    /// number twice, which would make it unreadable; what it holds can still be changed.
+    #[test]
+    fn a_file_with_no_number_left_takes_no_other_selection_and_stays_readable() {
+        let (_d, ws, n) = project();
+        let path = ws.root.join(SELECTIONS_FILE);
+        let item = |id: u32| format!(r#"{{"id":{id},"name":"x","messages":[{}],"saved_ms":0}}"#, n[0]);
+        for (next_id, id) in [(1, u32::MAX), (u32::MAX, u32::MAX), (u32::MAX, 1)] {
+            let what = format!("next {next_id}, last {id}");
+            std::fs::write(&path, format!(r#"{{"version":1,"next_id":{next_id},"items":[{}]}}"#, item(id))).unwrap();
+            for _ in 0..2 {
+                assert_eq!(save(&ws, "New", &n[..1], ME).unwrap_err().code, ErrorCode::OverLimit, "{what}");
+            }
+            assert_eq!(read(&ws.root).unwrap().len(), 1, "{what}");
+            assert_eq!(edit(&ws, id, Some("Renamed"), None, ME).unwrap().name, "Renamed", "{what}");
+            remove(&ws, id, ME).unwrap();
+        }
     }
 }
