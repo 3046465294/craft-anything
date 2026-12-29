@@ -449,6 +449,36 @@ pub fn real_folder(root: &Path) -> Result<PathBuf, ToolError> {
 /// another program racing to swap a checked folder for a link between the check and the open isn't
 /// covered (safe Rust has no `openat`), though the real-path check after the folders are made narrows it.
 pub fn create_new_within(root: &Path, parts: &[&str]) -> Result<(std::fs::File, PathBuf), Refused> {
+    let path = resolve_new_within(root, parts)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a raced-in link is opened (and refused as existing), not followed.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    match options.open(&path) {
+        Ok(f) => Ok((f, path)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let seen = std::fs::symlink_metadata(&path);
+            Err(in_the_way(path, seen))
+        }
+        Err(e) => Err(Refused::Io(path, e)),
+    }
+}
+
+/// Check the new file `parts` under `root` (a real path from [`real_folder`]) and make its folders:
+/// every name is plain, no folder is a link or a file, and the folders' real path stays inside `root`.
+/// Returns the path of the file, which doesn't exist yet. Shared by [`create_new_within`] and
+/// [`create_new_within_staged`].
+fn resolve_new_within(root: &Path, parts: &[&str]) -> Result<PathBuf, Refused> {
     let Some((file, folders)) = parts.split_last() else {
         return Err(Refused::UnsafeName(String::new()));
     };
@@ -487,32 +517,51 @@ pub fn create_new_within(root: &Path, parts: &[&str]) -> Result<(std::fs::File, 
     }
     let path = at.join(file);
     match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_symlink() => return Err(Refused::Link(path)),
-        Ok(_) => return Err(Refused::Exists(path)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Refused::Io(path, e)),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_OPEN_REPARSE_POINT: a raced-in link is opened (and refused as existing), not followed.
-        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(OPEN_REPARSE_POINT);
-    }
-    match options.open(&path) {
-        Ok(f) => Ok((f, path)),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let seen = std::fs::symlink_metadata(&path);
-            Err(in_the_way(path, seen))
-        }
+        Ok(m) if m.file_type().is_symlink() => Err(Refused::Link(path)),
+        Ok(_) => Err(Refused::Exists(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
         Err(e) => Err(Refused::Io(path, e)),
+    }
+}
+
+/// Create the new file `parts` under `root` (a real path from [`real_folder`], as [`create_new_within`])
+/// with the bytes `write` puts in it, and publish it atomically. `write` fills a private temporary file
+/// in the file's own folder, which is synced, and the temporary is then hard-linked to the final name.
+/// A hard link never replaces an existing name, so a file already there is refused and left as it was.
+/// If `write`, the sync or the publish fails, the temporary is removed and the final name is never
+/// created: no partial file is left. Returns the path written.
+///
+/// A file system without hard links (FAT, some network shares) publishes by a rename after the name is
+/// checked free. A file another program creates in that gap is then replaced. That is the one residual
+/// where no-overwrite is a check, not a kernel guarantee. Folders made for the file stay if the write fails.
+pub fn create_new_within_staged(root: &Path, parts: &[&str], write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<PathBuf, Refused> {
+    let path = resolve_new_within(root, parts)?;
+    let folder = path.parent().unwrap_or(root).to_path_buf();
+    let (tmp, mut file) = create_temp(&folder, &path, false, &COUNTER).map_err(|e| Refused::Io(path.clone(), std::io::Error::other(e.message.clone())))?;
+    let staged = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let published = match staged {
+        Ok(()) => publish_new(&tmp, &path),
+        Err(e) => Err(Refused::Io(path.clone(), e)),
+    };
+    // Removed on every path: after a link it is a second name for the file, after a failure it is litter.
+    if let Err(e) = std::fs::remove_file(&tmp)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::debug!("couldn't remove {}: {e}", tmp.display());
+    }
+    published.map(|()| path)
+}
+
+/// Give the synced temporary `tmp` the final name `path`, which must not exist.
+fn publish_new(tmp: &Path, path: &Path) -> Result<(), Refused> {
+    match std::fs::hard_link(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(in_the_way(path.to_path_buf(), std::fs::symlink_metadata(path))),
+        Err(_) => match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(tmp, path).map_err(|e| Refused::Io(path.to_path_buf(), e)),
+            seen => Err(in_the_way(path.to_path_buf(), seen)),
+        },
     }
 }
 
@@ -594,6 +643,64 @@ mod tests {
         assert!(path.starts_with(&root));
         assert!(matches!(create_new_within(&root, &["sub", "f"]), Err(Refused::Link(_))));
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_staged_write_publishes_the_exact_bytes_and_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        let path = create_new_within_staged(&root, &["sub", "f.bin"], |f| f.write_all(b"exact\0bytes")).unwrap();
+        assert_eq!(path, root.join("sub").join("f.bin"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"exact\0bytes");
+        assert_eq!(entries(&root.join("sub")), [std::ffi::OsString::from("f.bin")]);
+    }
+
+    #[test]
+    fn a_write_that_fails_part_way_leaves_no_final_file_and_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        let failed = create_new_within_staged(&root, &["f.bin"], |f| {
+            f.write_all(b"half of it")?;
+            Err(std::io::Error::other("disk full (test)"))
+        });
+        assert!(matches!(&failed, Err(Refused::Io(at, _)) if at == &root.join("f.bin")), "{failed:?}");
+        assert!(entries(&root).is_empty(), "{:?}", entries(&root));
+    }
+
+    #[test]
+    fn a_pre_existing_destination_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        std::fs::write(root.join("keep.txt"), b"original").unwrap();
+        let mut called = false;
+        let refused = create_new_within_staged(&root, &["keep.txt"], |f| {
+            called = true;
+            f.write_all(b"replacement")
+        });
+        assert!(matches!(refused, Err(Refused::Exists(_))), "{refused:?}");
+        assert!(!called, "nothing is written when the name is taken");
+        assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"original");
+        assert_eq!(entries(&root), [std::ffi::OsString::from("keep.txt")]);
+    }
+
+    #[test]
+    fn a_name_that_climbs_out_of_the_folder_is_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        let mut called = false;
+        let refused = create_new_within_staged(&root, &["..", "x"], |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(matches!(refused, Err(Refused::UnsafeName(_))), "{refused:?}");
+        assert!(!called);
+        assert!(entries(dir.path()).iter().all(|n| n == "out"));
     }
 
     #[test]

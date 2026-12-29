@@ -172,12 +172,10 @@ impl Budget {
 /// Read a file an ASAR keeps beside itself, or say why it can't be. Its size there is only the
 /// archive's word for it.
 fn read_unpacked(root: &std::path::Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
-    let file = super::artifact_tools::safe_components(name)?.iter().fold(root.to_path_buf(), |dir, part| dir.join(part));
-    match std::fs::symlink_metadata(&file) {
-        Ok(m) if !m.is_file() => Err("not a regular file".into()),
-        Ok(_) => read_capped(&file, max).map_err(|e| e.message),
-        Err(e) => Err(e.to_string()),
-    }
+    let parts = super::artifact_tools::safe_components(name)?;
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    // The same confined reader extraction and inventory use: a linked folder or part is refused, nothing is read past `max`.
+    craft_anything_platform::confined::read_confined(root, &parts, max).map_err(|e| e.to_string())
 }
 
 /// Read an input into files for the analyser. Returns the input, its subject, integrity problems
