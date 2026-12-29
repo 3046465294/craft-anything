@@ -6608,7 +6608,7 @@ fn older_saved_findings_are_reached_a_page_at_a_time() {
 fn the_built_by_menu_says_and_changes_the_choice_for_assistive_tech() {
     use craft_anything_ai::{BackendConfig, BackendKind};
     use egui::accesskit::{Action, ActionRequest, Role};
-    use egui_kittest::kittest::Queryable as _;
+    use egui_kittest::kittest::{NodeT, Queryable as _};
     let mut h = harness(|| {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
         let cfg = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true };
