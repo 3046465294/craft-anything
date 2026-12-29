@@ -451,7 +451,7 @@ Puts this request in the prompt box, to change and send.
 Hide these suggestions
 Estimate a build's time and cost
 Estimate a build
-No estimate yet: nothing like this has been built on this computer.
+No estimate yet: no build like this has been recorded on this computer.
 No estimate: the earlier builds on this computer couldn't be read.
 Took {time} last time
 Usually {time}

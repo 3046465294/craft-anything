@@ -85,12 +85,25 @@ pub struct PastBuild {
 /// The rounds of a project's first build: those of the request its first kept round worked on
 /// (`request_started_ms`), so a follow-up request's rounds don't make a new build look longer and
 /// dearer. Rounds saved before a round kept its request can't be told apart: all of those count,
-/// up to the first round that names its request. With more than [`rounds::MAX_ROUNDS_KEPT`]
-/// rounds the oldest are gone, and the first kept request stands in for the first build.
+/// up to the first round that names its request. None of them when the record began after the
+/// build did ([`begun_late`]).
 pub fn first_build(rounds: &[RoundRecord]) -> &[RoundRecord] {
+    if begun_late(rounds) {
+        return &[];
+    }
     let first = rounds.first().map(|r| r.request_started_ms);
     let n = rounds.iter().take_while(|r| Some(r.request_started_ms) == first).count();
     &rounds[..n]
+}
+
+/// Whether the project was built before its first kept round, so that round isn't its first build:
+/// the project was finished before rounds were recorded, or copied from one that was, or its
+/// oldest rounds are gone ([`rounds::MAX_ROUNDS_KEPT`]). The checks say so: the project counts
+/// them in `craft.json` from 1, once per round, and a copy takes them along, so the first check a
+/// record holds has a number no higher than its place in the record, unless checks came before.
+fn begun_late(rounds: &[RoundRecord]) -> bool {
+    let first = rounds.iter().enumerate().find_map(|(at, r)| Some((at + 1, r.check.as_ref()?)));
+    rounds.first().is_some_and(|r| r.round > 1) || first.is_some_and(|(place, c)| c.reused || c.round as usize > place)
 }
 
 impl PastBuild {
@@ -200,7 +213,7 @@ pub const UNSPLIT_LIMIT: &str = "Some of these builds were recorded before a rou
 pub enum NoneReason {
     /// No project is known on this computer.
     NoProjects,
-    /// Projects are known, but none has a round that ran to its check.
+    /// Projects are known, but none has a first build with a round that ran to its check.
     NoFinishedBuilds,
 }
 
