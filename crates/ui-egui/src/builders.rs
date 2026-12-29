@@ -449,6 +449,18 @@ pub fn built_by(app: &mut CraftApp, ui: &mut Ui) {
             }
         }
     });
+    // Apply the request again against the drop-down's own response id, after it is shown:
+    // opening before the show does not stick (the popup's own show pass closes it again), so
+    // the state a screen reader is told must be set here, where the list opens next frame.
+    let popup_id = r.response.id.with("popup");
+    if ui.input(|i| i.has_accesskit_action_request(r.response.id, egui::accesskit::Action::Expand)) {
+        egui::Popup::open_id(ui.ctx(), popup_id);
+        ui.ctx().request_repaint();
+    }
+    if ui.input(|i| i.has_accesskit_action_request(r.response.id, egui::accesskit::Action::Collapse)) {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+        ui.ctx().request_repaint();
+    }
     // The name carries the choice, so a screen reader says who builds; the value is the same text.
     let open = egui::ComboBox::is_open(ui.ctx(), r.response.id);
     let name = trf("Built by: {choice}", &[("choice", &shown)]);
