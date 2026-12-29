@@ -1573,6 +1573,10 @@ impl Workspace {
         if !self.manifest.app_in_root {
             gone(&self.app_dir())?;
         }
+        // A development build's rounds, when the folder's rounds.json is unmistakably that.
+        if let Some(rounds) = rounds::unreleased_path(&self.root) {
+            gone(&rounds)?;
+        }
         // craft.json last: a delete that stops part-way leaves a project that can be deleted again.
         for name in OWN_NAMES.iter().filter(|n| **n != MANIFEST) {
             gone(&self.root.join(name))?;
@@ -1922,8 +1926,6 @@ pub const OWN_NAMES: &[&str] = &[
     crate::questions::QUESTIONS_FILE,
     USAGE_FILE,
     USAGE_SET_ASIDE,
-    rounds::ROUNDS_FILE,
-    rounds::REPORT_FILE,
     ACTIVITY_LOG,
     ACTIVITY_LOG_OLD,
     ASSETS,
