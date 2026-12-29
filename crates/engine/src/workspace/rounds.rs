@@ -157,15 +157,18 @@ pub struct RoundRecord {
 }
 
 /// When the request a new run works on started: `now` for a new request (the person sent one,
-/// or the project has no rounds yet), else the request of the last recorded round, which the run
-/// carries on (none when that round was saved before requests were kept).
+/// or the project has no rounds yet), else the last request sent ([`begin_request`]), or that of
+/// the last recorded round, which the run carries on (none when that round was saved before
+/// requests were kept).
 pub fn request_start(root: &Path, new_request: bool, now: u64) -> Option<u64> {
     if new_request {
         return Some(now);
     }
-    match read(root).ok().and_then(|all| all.last().cloned()) {
-        Some(last) => last.request_started_ms,
-        None => Some(now),
+    let Some(saved) = load(root).ok().flatten() else { return Some(now) };
+    let sent = saved.request_started_ms;
+    match saved.rounds.last() {
+        Some(last) => sent.or(last.request_started_ms),
+        None => Some(sent.unwrap_or(now)),
     }
 }
 
@@ -351,6 +354,10 @@ struct Saved {
     version: u32,
     /// The number the next round gets, so a number is never given twice even after old rounds go.
     next_round: u32,
+    /// When the last request the person sent started ([`begin_request`]), which may have no round
+    /// yet. Missing until one is sent, and in files saved before it was kept (still version 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_started_ms: Option<u64>,
     rounds: Vec<RoundRecord>,
 }
 
@@ -417,6 +424,26 @@ fn unreadable(why: &str) -> ToolError {
 /// Save `record` as the project's next round and return it with its number. A file from a newer
 /// Craft Anything, or one that can't be read, is left as it is and the round isn't saved.
 pub fn record(root: &Path, mut record: RoundRecord) -> Result<RoundRecord, ToolError> {
+    change(root, |saved| {
+        let last = saved.rounds.last().map_or(0, |r| r.round);
+        record.round = saved.next_round.max(last.saturating_add(1)).max(1);
+        saved.next_round = record.round.saturating_add(1);
+        saved.rounds.push(record.clone());
+        let over = saved.rounds.len().saturating_sub(MAX_ROUNDS_KEPT);
+        saved.rounds.drain(..over);
+    })?;
+    Ok(record)
+}
+
+/// The person sent a new request at `started_ms`: kept before any round of it, so a run that ends
+/// before its first round (the builder is signed out) and is tried again still works on this
+/// request, not the one before it ([`request_start`]).
+pub fn begin_request(root: &Path, started_ms: u64) -> Result<(), ToolError> {
+    change(root, |saved| saved.request_started_ms = Some(started_ms))
+}
+
+/// Read, change and save the record under its lock.
+fn change(root: &Path, f: impl FnOnce(&mut Saved)) -> Result<(), ToolError> {
     let _one_at_a_time = RECORDING.lock().unwrap_or_else(PoisonError::into_inner);
     let _held = super::hold_lock(root, ROUNDS_LOCK, || {
         ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project's rounds.").with_remediation("The round wasn't saved.")
@@ -427,16 +454,11 @@ pub fn record(root: &Path, mut record: RoundRecord) -> Result<RoundRecord, ToolE
         None => {
             let left = unreleased_record(root);
             moved = left.is_some().then(|| root.join(UNRELEASED_FILE));
-            left.unwrap_or(Saved { version: ROUNDS_VERSION, next_round: 1, rounds: Vec::new() })
+            left.unwrap_or(Saved { version: ROUNDS_VERSION, next_round: 1, request_started_ms: None, rounds: Vec::new() })
         }
     };
-    let last = saved.rounds.last().map_or(0, |r| r.round);
-    record.round = saved.next_round.max(last.saturating_add(1)).max(1);
-    saved.next_round = record.round.saturating_add(1);
+    f(&mut saved);
     saved.version = ROUNDS_VERSION;
-    saved.rounds.push(record.clone());
-    let over = saved.rounds.len().saturating_sub(MAX_ROUNDS_KEPT);
-    saved.rounds.drain(..over);
     let json = serde_json::to_vec_pretty(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
     crate::project::write_atomic(&root.join(ROUNDS_FILE), &json)?;
     if let Some(old) = moved
@@ -444,7 +466,7 @@ pub fn record(root: &Path, mut record: RoundRecord) -> Result<RoundRecord, ToolE
     {
         log::warn!("couldn't remove {} after moving its rounds to {ROUNDS_FILE}: {e}", old.display());
     }
-    Ok(record)
+    Ok(())
 }
 
 /// A round under way: started before the builder's turn, finished after its check (or when it

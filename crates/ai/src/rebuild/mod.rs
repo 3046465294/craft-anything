@@ -686,6 +686,34 @@ fn needs_decompile_reminder(deep: bool, manifest: &craft_anything_engine::worksp
     deep && matches!(manifest.target, TargetRef::Local { .. }) && !manifest.decompiled
 }
 
+/// What the builder says in one turn, joined from its pieces.
+#[derive(Default)]
+struct Words {
+    said: String,
+    /// A tool started since the last words.
+    after_tool: bool,
+}
+
+impl Words {
+    fn tool_started(&mut self) {
+        self.after_tool = true;
+    }
+
+    /// Words that resume after a tool with a `[` may be the change list or the next requests,
+    /// which are read by their own lines: they start a line of their own. A coding agent's text
+    /// blocks end without a line break, so "Let me verify." and "[changes]" would share one and the
+    /// list would be lost. Other words are kept exactly as they came.
+    fn add(&mut self, text: &str) {
+        if self.after_tool && !text.trim().is_empty() {
+            self.after_tool = false;
+            if text.trim_start().starts_with('[') && !self.said.is_empty() && !self.said.ends_with('\n') {
+                self.said.push('\n');
+            }
+        }
+        self.said.push_str(text);
+    }
+}
+
 struct Worker {
     /// Told after each event.
     wake: Wake,
@@ -1175,6 +1203,13 @@ impl Worker {
         if new_request {
             progress.reset();
             progress.save(&ws.root)?;
+            // Before anything can stop the run, so Try again carries this request on. A record
+            // that can't be saved is said when the round is.
+            if let Some(started) = request_started
+                && let Err(e) = rounds::begin_request(&ws.root, started)
+            {
+                log::warn!("couldn't record when the request started: {:?}", e.code);
+            }
             // Ghidra, if the person stopped it for this project, may be used again (#948).
             let_ghidra_run_again(&ws.root, opts.asked);
         }
@@ -2273,7 +2308,7 @@ impl Worker {
         } else {
             agent.send(text);
         }
-        let mut reply = String::new();
+        let mut reply = Words::default();
         let mut failed = None;
         // The plan's limit windows the agent reports during this turn, saved with it (#941).
         let mut limits: Vec<LimitWindow> = Vec::new();
@@ -2314,7 +2349,7 @@ impl Worker {
                     refresh = false;
                 }
                 match &e {
-                    AgentEvent::TextDelta { text } => reply.push_str(text),
+                    AgentEvent::TextDelta { text } => reply.add(text),
                     // Our own loop asks before tools that need consent. The Build tools are the
                     // builder's job (they apply the approval policy themselves); nothing else runs.
                     AgentEvent::ConsentNeeded { call_id, tool, .. } => {
@@ -2334,6 +2369,9 @@ impl Worker {
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
                     AgentEvent::PlanUsage { windows } => limits.extend(windows.iter().cloned()),
                     _ => {}
+                }
+                if matches!(e, AgentEvent::ToolStarted { .. }) {
+                    reply.tool_started();
                 }
                 let done = matches!(e, AgentEvent::TurnDone { .. });
                 let mut shown = None;
@@ -2377,14 +2415,14 @@ impl Worker {
                         && let Some(spend) = self.spend.ended_at_cap(&ws.root, turn_billed, m)
                     {
                         self.spend.capped = Some(spend);
-                        return Ok(reply);
+                        return Ok(reply.said);
                     }
                     // An agent-level error (sign-in, crash, limits) ends the run: checking a
                     // build that never happened would only mislead.
                     if let Some((m, r)) = failed {
                         return Err(ToolError::new(ErrorCode::ProgramFailed, m).with_remediation(r.unwrap_or_default()));
                     }
-                    return Ok(reply);
+                    return Ok(reply.said);
                 }
             }
             if refresh && let Some(mut session) = self.shown().try_session() {
