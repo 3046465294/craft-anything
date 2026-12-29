@@ -625,6 +625,8 @@ Point at a message in the conversation and press its star, or move the keyboard 
 Copy this message
 Message copied.
 Open this message in its own window
+Show in the conversation
+Show in the conversation, to change it
 Message
 Move the keyboard to a message first (Tab goes through its buttons).
 That works on a finished message only: move the keyboard to one of yours or the builder's.

@@ -1,5 +1,5 @@
 //! Messages of a project's conversation in a window of their own (R2.14), so they stay in view while
-//! the conversation goes on: one message, with Copy and Star, or several, selected
+//! the conversation goes on: one message, with Copy, Show in the conversation and Star, or several, selected
 //! (`crate::selecting`) or saved as a selection (`crate::selections`), in the conversation's order
 //! with a line where others were left out between two. Several windows can be open; opening the
 //! same thing again brings its window to the front.
@@ -9,12 +9,15 @@
 //! selection's window follows its changes. It is closed with its own close button or Esc. Where the
 //! system has no windows for it, it is drawn inside the app's, as a build's activity is
 //! (`crate::activity_box`).
+//!
+//! Showing a message in the conversation brings the app's window to the front and leaves this one
+//! open. One drawn inside the app's closes instead: it lies over the conversation.
 
 use crate::i18n::{tr, trf};
 use crate::state::{Feed, FeedItem, Screen};
 use crate::theme::{self, ControlSize, Tokens};
 use crate::widgets::NamedScroll as _;
-use crate::{CraftApp, chat, feed_view, icons, message_actions, selections, stars};
+use crate::{CraftApp, chat, feed_view, icons, message_actions, outline, selections, stars};
 use craft_anything_ai::rebuild::feed::FeedId;
 use craft_anything_engine::workspace::Workspace;
 use craft_anything_engine::workspace::selections::Selection;
@@ -169,10 +172,10 @@ enum Shown<'a> {
 }
 
 impl Shown<'_> {
-    /// How many buttons its head has, Close aside.
+    /// How many buttons its head has that can be pressed, Close aside.
     fn buttons(&self) -> usize {
         match self {
-            Shown::One(..) => 2,
+            Shown::One(..) => 3,
             Shown::Many(_, said, _) => usize::from(!said.is_empty()),
             Shown::Nothing(_) => 0,
         }
@@ -237,6 +240,8 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
         }
         if let Some(id) = pressed.go_to {
             go_to = Some((w.root.clone(), id, w.embedded));
+            // The keyboard goes to the message, not back.
+            return !w.embedded;
         }
         if pressed.close {
             w.give_back(ctx);
@@ -249,7 +254,7 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
     }
     if let Some((root, id, embedded)) = go_to {
         app.state.screen = Screen::Project;
-        crate::outline::go_to(app, &root, id);
+        outline::go_to(app, &root, id);
         if !embedded {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
@@ -374,11 +379,16 @@ fn row_with_buttons(ui: &mut Ui, buttons: usize, lead: impl FnOnce(&mut Ui, f32)
     .inner
 }
 
-/// Who said it and when, or the selection's name, and at the other end Copy, Star for one message
-/// and, inside the app's window, Close.
+/// Who said it and when, or the selection's name, and at the other end Copy, for one message Show
+/// in the conversation and Star, and, inside the app's window, Close. Show stays, off with the
+/// reason, while its one message can't be shown.
 fn head(ui: &mut Ui, w: &MessageWindow, shown: &Shown<'_>, pressed: &mut Pressed) {
     let t = Tokens::get(ui.ctx());
-    let buttons = shown.buttons();
+    let off = match shown {
+        Shown::Nothing(why) if matches!(w.of, Of::Message(_)) => Some(why.as_str()),
+        _ => None,
+    };
+    let buttons = shown.buttons() + usize::from(off.is_some());
     let places = row_with_buttons(ui, buttons + usize::from(w.embedded), |ui, most| match shown {
         Shown::One(m, _) => speaker(ui, m, most),
         Shown::Many(name, said, _) => {
@@ -394,9 +404,15 @@ fn head(ui: &mut Ui, w: &MessageWindow, shown: &Shown<'_>, pressed: &mut Pressed
     });
     let copy = w.part("copy the words");
     match (shown, places.as_slice()) {
-        (Shown::One(m, starred), [at, star, ..]) => {
+        (Shown::Nothing(_), [at, ..]) if off.is_some() => {
+            outline::show_button(ui, *at, w.part("show"), off);
+        }
+        (Shown::One(m, starred), [at, show, star, ..]) => {
             if icons::button_at(ui, *at, copy, icons::Meaning::Copy.icon(), "Copy the message").clicked() {
                 ui.ctx().copy_text(m.words.to_string());
+            }
+            if outline::show_button(ui, *show, w.part("show"), None) {
+                pressed.go_to = Some(m.id.clone());
             }
             if stars::toggle(ui, *star, w.part("star"), *starred).clicked() {
                 pressed.star = Some(!starred);
@@ -451,7 +467,7 @@ fn list(ui: &mut Ui, w: &mut MessageWindow, said: &[Said<'_>], gone: usize, glos
                 if icons::button_at(ui, *copy, id.with("copy its words"), icons::Meaning::Copy.icon(), "Copy the message").clicked() {
                     ui.ctx().copy_text(m.words.to_string());
                 }
-                if icons::button_at(ui, *show, id.with("show"), icons::Meaning::InPlace.icon(), "Show in the conversation").clicked() {
+                if outline::show_button(ui, *show, id.with("show"), None) {
                     pressed.go_to = Some(m.id.clone());
                 }
             }

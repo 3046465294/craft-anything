@@ -3293,6 +3293,9 @@ branch and merged into that one after review and green checks.
       the starred messages and the selections, each opened in its own window, shown and changed in
       the conversation, renamed or removed; the CLI and MCP have the same through the
       `project_selection_*` tools — branch `feature/r2.14-saved-selections`
+- [x] "Show in the conversation" wherever a message is shown outside it: a message's own window
+      and each starred row have the button a selection's window has; off, with the reason, when
+      the message is gone or its project isn't open — branch `feature/r2.14-jump-to-message`
 - [ ] Send a saved selection's messages to the builder with the next request, as what it is about
 - [ ] A pinned build's Rename and Delete dialogs, closed with Esc or a click outside, give the
       keyboard back to what opened them, as a selection's do (`selections::give_back`)

@@ -303,6 +303,17 @@ pub fn button_at(ui: &mut egui::Ui, rect: Rect, id: egui::Id, name: &str, toolti
     drawn(ui, rect, resp, name, false, tooltip)
 }
 
+/// [`button_at`] that can't be pressed now. Its name is `label`, what it does when it can, then
+/// `why` it can't, which is its tooltip too; both translated.
+pub fn off_button_at(ui: &mut egui::Ui, rect: Rect, id: egui::Id, name: &str, label: &str, why: &str) {
+    paint(ui, rect, name, (rect.height() * 0.55).round(), Tokens::get(ui.ctx()).text_faint);
+    // A child of its own, so the layout under it doesn't move.
+    let resp = ui.new_child(egui::UiBuilder::new().max_rect(rect).disabled()).interact(rect, id, Sense::click());
+    let said = crate::i18n::trf("{who}: {what}", &[("who", label), ("what", why)]);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, false, &said));
+    resp.on_disabled_hover_text(why);
+}
+
 fn drawn(ui: &egui::Ui, rect: Rect, resp: Response, name: &str, selected: bool, tooltip: &str) -> Response {
     let t = Tokens::get(ui.ctx());
     let box_size = rect.height();

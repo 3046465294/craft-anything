@@ -10687,6 +10687,148 @@ mod outline_and_stars {
         assert!(message(&h, "Make a notes app").is_positive(), "and it is in view");
     }
 
+    const SHOW: &str = "Show in the conversation";
+
+    /// The keyboard is on the first message, which is in view and under no window.
+    fn at_the_first_message(h: &Harness<'static, CraftApp>, case: &str) {
+        let now: Vec<_> = h.query_all_by(|n| n.is_focused()).map(|n| (n.accesskit_node().role(), n.accesskit_node().label().unwrap_or_default())).collect();
+        assert!(matches!(&now[..], [(Role::Article, l)] if l.starts_with("You: Make a notes app")), "{case}: the keyboard is on the message, not {now:?}");
+        let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+        let at = message(h, "Make a notes app");
+        assert!(feed.contains_rect(at), "{case}: the message at {at:?} is in view in {feed:?}");
+        assert!(h.query_by_label("Close this window").is_none(), "{case}: no window lies over it");
+    }
+
+    /// A starred row's button goes to its message as choosing the row does, also where the side
+    /// panel is open over the conversation: the panel makes way and doesn't keep the keyboard.
+    #[test]
+    fn a_starred_rows_button_shows_its_message_in_the_conversation() {
+        use craft_anything_ui_egui::panes::{self, Pane};
+        let (_d, ws) = project();
+        stars::add(&ws, number(&ws, "Make a notes app")).unwrap();
+        for size in [ROOMY, egui::vec2(760.0, 520.0)] {
+            let mut h = open(&ws, Mode::Beginner, size);
+            if h.state().state.panes.narrow(Pane::Side) {
+                panes::set_open(h.state_mut(), Pane::Side, true);
+                h.run_steps(SETTLE);
+            }
+            saved_tab(&mut h);
+            h.get_by(|n| n.role() == Role::ListItem && n.label().is_some_and(|l| l.starts_with("You: Make a notes app"))).focus();
+            h.run_steps(2);
+            press(&mut h, Key::Tab);
+            assert!(h.get_by_role_and_label(Role::Button, SHOW).is_focused(), "{size:?}: Tab reaches it from the row");
+            press(&mut h, Key::Enter);
+            at_the_first_message(&h, &format!("{size:?}"));
+        }
+    }
+
+    /// A single message's window and each message in a selection's go to it in the conversation,
+    /// which the window, drawn over it here, then doesn't cover.
+    #[test]
+    fn a_message_windows_button_shows_its_message_in_the_conversation() {
+        use craft_anything_ui_egui::message_window;
+        let (_d, ws) = project();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        let id = h.state().state.feed.entries().next().map(|e| e.id).unwrap();
+        let ctx = h.ctx.clone();
+        message_window::open(h.state_mut(), &ctx, &id);
+        h.run_steps(SETTLE);
+        // Its Copy, the button before.
+        let show = h.get_by_role_and_label(Role::Button, SHOW).rect();
+        h.query_all_by_role_and_label(Role::Button, "Copy the message").find(|n| n.rect().y_range() == show.y_range()).expect("the window's Copy").focus();
+        h.run_steps(2);
+        press(&mut h, Key::Tab);
+        assert!(h.get_by_role_and_label(Role::Button, SHOW).is_focused(), "Tab reaches it");
+        press(&mut h, Key::Enter);
+        at_the_first_message(&h, "one message");
+
+        selections::save(&ws, "Beginnings", &[number(&ws, "Make a notes app")], AddedBy::Person).unwrap();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        saved_tab(&mut h);
+        h.get_by(|n| n.role() == Role::ListItem && n.label().is_some_and(|l| l.starts_with("Beginnings"))).focus();
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        click(&mut h, SHOW);
+        at_the_first_message(&h, "a selection");
+    }
+
+    /// What can't be shown keeps its button, off, and its name says why: a message that is gone or
+    /// whose project isn't open, and a selection with none of its messages left.
+    #[test]
+    fn showing_a_message_that_is_not_there_is_off_and_says_why() {
+        use craft_anything_ui_egui::message_window;
+        let (_d, ws) = project();
+        let (_other, other) = project();
+        selections::save(&ws, "Beginnings", &[number(&ws, "Make a notes app")], AddedBy::Person).unwrap();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        saved_tab(&mut h);
+        let id = h.state().state.feed.entries().next().map(|e| e.id).unwrap();
+        let ctx = h.ctx.clone();
+        message_window::open(h.state_mut(), &ctx, &id);
+        h.run_steps(SETTLE);
+        let off = |h: &Harness<'static, CraftApp>, starts: &str| {
+            let all: Vec<_> =
+                h.query_all_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(starts))).map(|n| n.accesskit_node()).collect();
+            assert_eq!(all.len(), 1, "one button starts with {starts}");
+            all[0].is_disabled()
+        };
+        assert!(!off(&h, "Show in the conversation, to change it") && !h.get_by_role_and_label(Role::Button, SHOW).accesskit_node().is_disabled());
+        h.state_mut().state.feed.clear();
+        h.run_steps(2);
+        assert!(off(&h, "Show in the conversation: This message is no longer in the conversation."));
+        assert!(off(&h, "Show in the conversation, to change it: Its messages are no longer in the conversation."));
+        h.state_mut().open_workspace(other);
+        h.run_steps(SETTLE);
+        assert!(off(&h, "Show in the conversation: Notes isn't open."));
+    }
+
+    /// At the panel's narrowest and at 200% a starred row's buttons, who said it and when don't
+    /// touch, and when is whole: the name is what is cut.
+    #[test]
+    fn a_starred_rows_words_and_buttons_stay_apart_at_the_narrowest() {
+        use craft_anything_ui_egui::panes::{self, Pane};
+        let (_d, ws) = project();
+        stars::add(&ws, number(&ws, "Starting with the list.")).unwrap();
+        for (size, zoom) in [(ROOMY, 1.0), (egui::vec2(760.0, 520.0), 1.0), (ROOMY, 2.0), (egui::vec2(760.0, 520.0), 2.0)] {
+            let mut h = open(&ws, Mode::Beginner, size);
+            h.state_mut().backends[0].name = "A builder whose name is long".into();
+            h.state_mut().state.side_width = panes::SIDE.min;
+            h.ctx.set_zoom_factor(zoom);
+            h.run_steps(SETTLE);
+            if h.state().state.panes.narrow(Pane::Side) {
+                panes::set_open(h.state_mut(), Pane::Side, true);
+                h.run_steps(SETTLE);
+            }
+            saved_tab(&mut h);
+            let case = format!("{size:?} at {zoom}x");
+            let row = h.get_by(|n| n.role() == Role::ListItem && n.label().is_some_and(|l| l.contains("Starting with the list."))).rect();
+            // On one line: a pane open over the conversation can have a message's own under the row.
+            let line = h.get_by_role_and_label(Role::Button, SHOW).rect().y_range();
+            let button = |name: &str| {
+                let there = |r: &egui::Rect| row.contains_rect(*r) && r.y_range() == line;
+                h.query_all_by_role_and_label(Role::Button, name).map(|n| n.rect()).find(there).expect("the button")
+            };
+            let buttons = [SHOW, "Open in its own window", "Star"].map(button);
+            assert!(buttons.windows(2).all(|two| two[0].right() <= two[1].left() + 0.5), "{case}: {buttons:?}");
+            // The words on the buttons' line: the name, then when.
+            let mut words: Vec<(egui::Rect, String, bool)> = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.rect.translate(t.pos.to_vec2()), t.galley.text().to_string(), t.galley.elided)),
+                    _ => None,
+                })
+                .filter(|(r, ..)| row.contains_rect(*r) && buttons[0].y_range().contains(r.center().y))
+                .collect();
+            words.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+            let [(name, _, name_cut), (when, said, cut)] = &words[..] else { panic!("{case}: {words:?}") };
+            assert!(said == "just now" && !cut && *name_cut, "{case}: when is whole and the name is cut: {words:?}");
+            assert!(name.width() > 24.0, "{case}: something of the name shows: {words:?}");
+            assert!(name.right() <= when.left() && when.right() <= buttons[0].left(), "{case}: {words:?} by {buttons:?}");
+        }
+    }
+
     /// A message's own window has all of it, also what the conversation folds away; opening it
     /// again keeps one window; Esc closes it and the keyboard goes back. When the message is gone,
     /// the window says so instead of showing other words.
