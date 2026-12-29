@@ -84,6 +84,8 @@ pub mod project_rounds;
 pub mod follow_up_tools;
 // The messages starred in a project's conversation.
 pub mod star_tools;
+// Messages of a project's conversation picked and kept together under a name.
+pub mod selection_tools;
 // Pinned builds: kept copies of a project's build, and what they started.
 pub mod pin_tools;
 pub mod setup_tools;
@@ -142,6 +144,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(project_rounds::specs());
     v.extend(follow_up_tools::specs());
     v.extend(star_tools::specs());
+    v.extend(selection_tools::specs());
     v.extend(pin_tools::specs());
     v.extend(setup_tools::specs());
     v.extend(build_tools::specs());

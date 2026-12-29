@@ -87,7 +87,7 @@ pub fn list(ws: &Workspace) -> Result<Vec<Star>, ToolError> {
 /// The conversation to check a change against, and whether it is the saved file as written (so
 /// stars missing from it may be dropped). A missing, unreadable or damaged `feed.json` gives the
 /// history rebuilt from the project, whose rows aren't the saved items: nothing is dropped then.
-fn conversation(ws: &Workspace) -> (Feed, bool) {
+pub(super) fn conversation(ws: &Workspace) -> (Feed, bool) {
     let present = std::fs::symlink_metadata(ws.root.join(feed::FEED_FILE)).is_ok();
     let loaded = feed::load_for_write(ws);
     let whole = present && loaded.is_saved_whole();

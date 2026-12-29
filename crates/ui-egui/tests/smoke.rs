@@ -10184,14 +10184,14 @@ mod outline_and_stars {
     }
 
     /// Simple mode has no Outline tab, and Show the outline says it is Advanced mode's instead of
-    /// doing nothing. Its messages can be starred, and the Starred tab lists them.
+    /// doing nothing. Its messages can be starred, and the Saved tab lists them.
     #[test]
     fn simple_mode_has_no_outline_tab_but_has_stars_and_their_tab() {
         let (_d, ws) = project();
         let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
         assert!(h.query_by_role_and_label(Role::Tab, "Overview").is_some(), "the side panel is there");
         assert!(h.query_by_role_and_label(Role::Tab, "Outline").is_none(), "no Outline tab");
-        assert!(tab_words(&h, &["Overview", "Checks", "Starred"]).iter().all(Option::is_some), "the tabs keep their words");
+        assert!(tab_words(&h, &["Overview", "Checks", "Saved"]).iter().all(Option::is_some), "the tabs keep their words");
         assert!(h.query_all_by_role_and_label(Role::Button, "Star").next().is_some(), "its messages can be starred");
         // Ctrl+K, Ctrl+3.
         let m = Modifiers::COMMAND;
@@ -10237,7 +10237,7 @@ mod outline_and_stars {
     fn the_outline_tab_fits_the_narrowest_panel() {
         use craft_anything_ui_egui::panes::{self, Pane};
         let (_d, ws) = project();
-        let names = ["Overview", "Checks", "Outline", "Starred"];
+        let names = ["Overview", "Checks", "Outline", "Saved"];
         for (size, zoom, width) in
             [((1280.0, 820.0), 1.0, None), ((1280.0, 820.0), 1.0, Some(260.0)), ((760.0, 520.0), 1.0, Some(260.0)), ((1280.0, 820.0), 2.0, Some(260.0))]
         {
@@ -10264,7 +10264,7 @@ mod outline_and_stars {
             assert!(list.right() <= h.ctx.content_rect().right() + 0.5, "the tabs are cut off, {case}");
             let tab = |label: &str| h.get_by_role_and_label(Role::Tab, label).rect();
             assert!(names.windows(2).all(|two| tab(two[0]).right() <= tab(two[1]).left() + 0.5), "side by side, {case}");
-            assert!(tab("Starred").right() <= list.right() + 0.5, "the last tab is inside the row, {case}");
+            assert!(tab("Saved").right() <= list.right() + 0.5, "the last tab is inside the row, {case}");
             outline_tab(&mut h);
             for name in ["You", "Checks", "Problems", "Needs you", "Starred"] {
                 let r = h.get_by_role_and_label(Role::Button, name).rect();
@@ -10414,7 +10414,7 @@ mod outline_and_stars {
         assert!(matches!(starred, Some(FeedItem::User(u)) if u.text() == words), "the one the keyboard was in");
     }
 
-    const ACTIONS: [&str; 3] = ["Copy the message", "Open in its own window", "Star"];
+    const ACTIONS: [&str; 4] = ["Copy the message", "Open in its own window", "Select this message", "Star"];
 
     /// Where the message that says `words` is, in the conversation.
     fn message(h: &Harness<'static, CraftApp>, words: &str) -> egui::Rect {
@@ -10443,8 +10443,8 @@ mod outline_and_stars {
         })
     }
 
-    fn starred_tab(h: &mut Harness<'static, CraftApp>) {
-        h.get_by_role_and_label(Role::Tab, "Starred").click();
+    fn saved_tab(h: &mut Harness<'static, CraftApp>) {
+        h.get_by_role_and_label(Role::Tab, "Saved").click();
         h.run_steps(SETTLE);
     }
 
@@ -10464,11 +10464,11 @@ mod outline_and_stars {
             h.ctx.memory_mut(|m| m.stop_text_input());
             h.run_steps(SETTLE);
             let shown = |h: &Harness<'static, CraftApp>| ACTIONS.map(|a| painted(h, action(h, &words, a).rect()));
-            assert_eq!(shown(&h), [false; 3], "{words}: at rest");
+            assert_eq!(shown(&h), [false; 4], "{words}: at rest");
             let at = message(&h, &words);
             h.hover_at(at.center());
             h.run_steps(3);
-            assert_eq!(shown(&h), [true; 3], "{words}: under the pointer");
+            assert_eq!(shown(&h), [true; 4], "{words}: under the pointer");
             assert_eq!(message(&h, &words), at, "{words}: nothing moved");
             h.hover_at(egui::pos2(2.0, 2.0));
             action(&h, &words, ACTIONS[0]).focus();
@@ -10479,18 +10479,18 @@ mod outline_and_stars {
                     h.run_steps(2);
                 }
                 assert!(action(&h, &words, a).is_focused(), "{words}: Tab reaches {a}");
-                assert_eq!(shown(&h), [true; 3], "{words}: with the keyboard on {a}");
+                assert_eq!(shown(&h), [true; 4], "{words}: with the keyboard on {a}");
             }
         }
     }
 
-    /// Starred messages are listed under Starred in the conversation's order; taking a star off
+    /// Starred messages are listed under Saved in the conversation's order; taking a star off
     /// there takes its row away and the keyboard goes to the row that is left, then to the tab.
     #[test]
     fn starring_from_a_message_lists_it_under_starred_and_unstarring_removes_it() {
         let (_d, ws) = project();
         let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
-        starred_tab(&mut h);
+        saved_tab(&mut h);
         h.get_by_label("No starred messages yet.");
         let (request, reply) = (format!("Request {}", PAIRS - 1), format!("Reply {}.", PAIRS - 1));
         for (i, words) in [&reply, &request].into_iter().enumerate() {
@@ -10512,14 +10512,14 @@ mod outline_and_stars {
         h.get_by_label("No starred messages yet.");
     }
 
-    /// Choosing a row under Starred brings its message into view and moves the keyboard to it.
+    /// Choosing a starred row under Saved brings its message into view and moves the keyboard to it.
     #[test]
     fn choosing_a_starred_row_goes_to_its_message_with_the_keyboard() {
         let (_d, ws) = project();
         let first = feed::load(&ws).entries().next().and_then(|e| e.id.number()).unwrap();
         stars::add(&ws, first).unwrap();
         let mut h = open(&ws, Mode::Beginner, egui::vec2(1280.0, 820.0));
-        starred_tab(&mut h);
+        saved_tab(&mut h);
         let at = row_starting(&h, "You: Make a notes app").center_bottom() - egui::vec2(0.0, 6.0);
         h.hover_at(at);
         h.drag_at(at);
@@ -10659,6 +10659,264 @@ mod outline_and_stars {
                 }
                 assert!(buttons.windows(2).all(|two| two[0].right() <= two[1].left() + 0.5), "{case}: the actions overlap: {buttons:?}");
             }
+        }
+    }
+
+    // ---- selecting messages, and saved selections ---------------------------------------------
+
+    use craft_anything_engine::workspace::follow_ups::AddedBy;
+    use craft_anything_engine::workspace::selections;
+
+    const ROOMY: egui::Vec2 = egui::vec2(1280.0, 820.0);
+
+    /// The saved number of the message that says `words`.
+    fn number(ws: &Workspace, words: &str) -> u64 {
+        let f = feed::load(ws);
+        let said = |i: &FeedItem| match i {
+            FeedItem::User(u) => u.text() == words,
+            FeedItem::Agent { text, .. } => text == words,
+            _ => false,
+        };
+        f.entries().find(|e| said(e.item)).and_then(|e| e.id.number()).expect("the message was saved")
+    }
+
+    /// The checkbox of the message that says `words`.
+    fn tick<'a>(h: &'a Harness<'static, CraftApp>, words: &'a str) -> egui_kittest::Node<'a> {
+        h.get_by(move |n| n.role() == Role::CheckBox && n.label().is_some_and(|l| l.strip_prefix("Select: ") == Some(words)))
+    }
+
+    fn checked(h: &Harness<'static, CraftApp>, words: &str) -> bool {
+        tick(h, words).accesskit_node().toggled() == Some(Toggled::True)
+    }
+
+    /// The numbers ticked, in order.
+    fn ticked(h: &Harness<'static, CraftApp>) -> Option<Vec<u64>> {
+        let mut n: Vec<u64> = h.state().selecting.as_ref()?.ticked.iter().copied().collect();
+        n.sort_unstable();
+        Some(n)
+    }
+
+    /// Whether the bar says `n` are selected.
+    fn bar_says(h: &Harness<'static, CraftApp>, n: usize) -> bool {
+        let words = format!("{n} selected");
+        h.query_by(|node| {
+            node.role() == Role::Label && node.live() == egui::accesskit::Live::Off && node.value().or_else(|| node.label()).as_deref() == Some(&words)
+        })
+        .is_some()
+    }
+
+    fn press(h: &mut Harness<'static, CraftApp>, key: Key) {
+        h.key_press(key);
+        h.run_steps(SETTLE);
+    }
+
+    /// Start selecting with the message that says `words`, from its Select button.
+    fn select(h: &mut Harness<'static, CraftApp>, words: &str) {
+        action(h, words, "Select this message").click();
+        h.run_steps(SETTLE);
+    }
+
+    fn click(h: &mut Harness<'static, CraftApp>, name: &str) {
+        h.get_by_role_and_label(Role::Button, name).click();
+        h.run_steps(SETTLE);
+    }
+
+    /// A message's Select button puts a checkbox on every saved message, its own ticked, where the
+    /// button was, and nothing moves. Space ticks and unticks, Tab goes to the next message's, the
+    /// bar keeps count, and Esc stops with the keyboard back on the message.
+    #[test]
+    fn selecting_starts_from_a_message_moves_nothing_and_the_keyboard_does_all_of_it() {
+        let (_d, ws) = project();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        let (request, reply) = (format!("Request {}", PAIRS - 1), format!("Reply {}.", PAIRS - 1));
+        let places = |h: &Harness<'static, CraftApp>| [message(h, &request), message(h, &reply)];
+        let (before, button) = (places(&h), action(&h, &request, "Select this message").rect());
+        select(&mut h, &request);
+        assert_eq!(places(&h), before, "no message moved");
+        assert!(button.contains(tick(&h, &request).rect().center()), "the checkbox is where the button was");
+        assert!(checked(&h, &request) && !checked(&h, &reply), "only the message pressed is ticked");
+        assert!(painted(&h, tick(&h, &reply).rect().expand(2.0)), "a checkbox shows without the pointer over it");
+        assert!(bar_says(&h, 1));
+        let said = |h: &Harness<'static, CraftApp>, words: &str| {
+            h.query_by(|n| n.live() == egui::accesskit::Live::Polite && n.label().or_else(|| n.value()).is_some_and(|s| s.contains(words))).is_some()
+        };
+        assert!(said(&h, "Selecting messages: 1 selected"), "starting is said");
+        tick(&h, &request).focus();
+        h.run_steps(2);
+        press(&mut h, Key::Tab);
+        assert!(tick(&h, &reply).is_focused(), "Tab goes to the next message's checkbox");
+        press(&mut h, Key::Space);
+        assert!(checked(&h, &reply) && bar_says(&h, 2), "Space ticks it");
+        assert!(said(&h, "2 selected"), "the count is said");
+        press(&mut h, Key::Space);
+        assert!(!checked(&h, &reply) && bar_says(&h, 1), "and unticks it");
+        press(&mut h, Key::Escape);
+        assert_eq!(ticked(&h), None, "Esc stops");
+        assert!(said(&h, "Stopped selecting"), "stopping is said");
+        assert!(action(&h, &reply, "Select this message").is_focused(), "the keyboard is on the message it was in");
+        assert_eq!(places(&h), before, "still nothing moved");
+    }
+
+    /// Shift+click ticks every message from the last one pressed to this one; what is between them
+    /// and isn't a message isn't counted.
+    #[test]
+    fn shift_click_selects_the_messages_between() {
+        let (_d, ws) = project();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        select(&mut h, &format!("Reply {}.", PAIRS - 3));
+        let last = format!("Request {}", PAIRS - 1);
+        h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+        tick(&h, &last).click_modifiers(Modifiers::SHIFT);
+        h.run_steps(2);
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(SETTLE);
+        let between = [format!("Reply {}.", PAIRS - 3), format!("Request {}", PAIRS - 2), format!("Reply {}.", PAIRS - 2), last];
+        assert_eq!(ticked(&h), Some(between.iter().map(|w| number(&ws, w)).collect()));
+        assert!(bar_says(&h, between.len()));
+    }
+
+    /// Another project's page stops selecting: the numbers ticked are this conversation's.
+    #[test]
+    fn selecting_stops_on_another_projects_page() {
+        let (_d, ws) = project();
+        let (_other, other) = project();
+        let reply = format!("Reply {}.", PAIRS - 1);
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        select(&mut h, &reply);
+        h.state_mut().open_workspace(other);
+        h.run_steps(SETTLE);
+        assert_eq!(ticked(&h), None);
+    }
+
+    /// Messages that aren't next to each other are saved under the name asked for, listed under
+    /// Saved, and open in one window with only them, in order, the ones between counted. Esc in the
+    /// name's dialog goes back to the messages, still ticked.
+    #[test]
+    fn messages_apart_are_saved_listed_and_open_in_order_with_what_is_between_marked() {
+        let (_d, ws) = project();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        let (first, second) = (format!("Request {}", PAIRS - 3), format!("Reply {}.", PAIRS - 1));
+        // Picked last to first: the conversation's order is kept, not the picking's.
+        select(&mut h, &second);
+        tick(&h, &first).click();
+        h.run_steps(SETTLE);
+        click(&mut h, "Save selection…");
+        assert_eq!(h.state().state.rename_input, first, "the first message's words are offered");
+        assert!(h.get_by_role_and_label(Role::TextInput, "Selection name").is_focused());
+        press(&mut h, Key::Escape);
+        assert!(h.state().state.modal.is_none() && ticked(&h).is_some_and(|t| t.len() == 2), "Esc only backs out of the name");
+        assert!(h.get_by_role_and_label(Role::Button, "Save selection…").is_focused(), "to the button that asked");
+        click(&mut h, "Save selection…");
+        h.state_mut().state.rename_input = "Kept apart".into();
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        assert!(wait(&mut h, |_| selections::read(&ws.root).is_ok_and(|s| s.len() == 1)), "it was saved");
+        h.run_steps(SETTLE);
+        let saved = selections::read(&ws.root).unwrap().remove(0);
+        assert_eq!((saved.name.as_str(), saved.messages), ("Kept apart", vec![number(&ws, &first), number(&ws, &second)]));
+        assert_eq!(ticked(&h), None, "saving is the end of selecting");
+        saved_tab(&mut h);
+        let row = h.get_by(|n| n.role() == Role::ListItem && n.label().is_some_and(|l| l.starts_with("Kept apart, 2 messages")));
+        row.focus();
+        h.run_steps(2);
+        let before: Vec<_> = h.query_all_by(|n| n.role() == Role::Label).map(|n| n.accesskit_node().id()).collect();
+        press(&mut h, Key::Enter);
+        assert_eq!(h.state().message_windows.len(), 1);
+        h.get_by_label("Kept apart · Notes");
+        // What is new on the screen: the conversation behind the window has these words too.
+        let mut words: Vec<(f32, String)> = h
+            .query_all_by(|n| n.role() == Role::Label && !before.contains(&n.id()))
+            .filter_map(|n| Some((n.rect().top(), n.accesskit_node().value().or_else(|| n.accesskit_node().label())?)))
+            .filter(|(_, w)| w.starts_with("Request ") || w.starts_with("Reply ") || w.contains("not in this selection"))
+            .collect();
+        words.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let words: Vec<String> = words.into_iter().map(|(_, w)| w).collect();
+        // Between them: the first's reply, the next pair and the last request.
+        assert_eq!(words, [first, "4 messages not in this selection".into(), second]);
+    }
+
+    /// "Show in the conversation" ticks exactly a selection's messages and brings the first into
+    /// view; saving then changes that selection, and "Save as new" keeps it and adds one.
+    #[test]
+    fn a_saved_selection_is_ticked_again_changed_and_saved_over_or_beside() {
+        let (_d, ws) = project();
+        let picked: Vec<u64> = ["Make a notes app", "Reply 1."].map(|w| number(&ws, w)).to_vec();
+        selections::save(&ws, "Beginnings", &picked, AddedBy::Person).unwrap();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        saved_tab(&mut h);
+        click(&mut h, "Show in the conversation, to change it");
+        assert_eq!(ticked(&h).as_ref(), Some(&picked), "exactly its messages");
+        let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+        assert!(feed.contains_rect(message(&h, "Make a notes app")), "the first is in view");
+        for (button, kept, all) in [("Update", 3, 1), ("Save as new", 2, 2)] {
+            if ticked(&h).is_none() {
+                click(&mut h, "Show in the conversation, to change it");
+            }
+            tick(&h, "Starting with the list.").click();
+            h.run_steps(SETTLE);
+            click(&mut h, "Save selection…");
+            assert_eq!(h.state().state.rename_input, "Beginnings", "its own name is offered");
+            click(&mut h, button);
+            assert!(wait(&mut h, |app| app.selecting.is_none()), "{button}: saved");
+            h.run_steps(SETTLE);
+            let saved = selections::read(&ws.root).unwrap();
+            assert_eq!((saved.len(), saved.last().unwrap().messages.len()), (all, kept), "{button}");
+            assert_eq!(saved[0].messages.len(), 3, "{button}: the first one keeps what Update gave it");
+        }
+    }
+
+    /// Renaming and removing from the Saved tab: removing asks first, and keeping it changes nothing.
+    #[test]
+    fn a_selection_is_renamed_and_removed_from_the_saved_tab_after_asking() {
+        let (_d, ws) = project();
+        selections::save(&ws, "Before", &[number(&ws, "Reply 1.")], AddedBy::Person).unwrap();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        saved_tab(&mut h);
+        let names = || selections::read(&ws.root).unwrap().into_iter().map(|s| s.name).collect::<Vec<_>>();
+        click(&mut h, "Rename this selection…");
+        h.state_mut().state.rename_input = "After".into();
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        assert!(wait(&mut h, |_| names() == ["After"]));
+        h.run_steps(SETTLE);
+        click(&mut h, "Remove this selection…");
+        assert_eq!(names(), ["After"], "it asks first");
+        click(&mut h, "Keep it");
+        assert_eq!(names(), ["After"]);
+        click(&mut h, "Remove this selection…");
+        click(&mut h, "Remove the selection");
+        assert!(wait(&mut h, |_| names().is_empty()));
+        h.run_steps(SETTLE);
+        assert!(h.query_by_label_contains("None saved yet.").is_some(), "the tab says how to save one");
+    }
+
+    /// The bar stays inside the page, over the conversation and the prompt box, and its buttons
+    /// apart, in the smallest window and at 200%.
+    #[test]
+    fn the_selection_bar_fits_the_smallest_window_and_200_percent() {
+        let (_d, ws) = project();
+        for (size, zoom) in [((1280.0, 820.0), 1.0), ((760.0, 520.0), 1.0), ((760.0, 520.0), 2.0)] {
+            let mut h = open(&ws, Mode::Beginner, egui::vec2(size.0, size.1));
+            h.ctx.set_zoom_factor(zoom);
+            h.run_steps(SETTLE);
+            action(&h, &format!("Reply {}.", PAIRS - 1), "Select this message").focus();
+            h.run_steps(SETTLE);
+            press(&mut h, Key::Enter);
+            let case = format!("{size:?} at {zoom}x");
+            assert!(bar_says(&h, 1), "{case}");
+            let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+            let window = h.ctx.content_rect();
+            let button = |names: &[&str]| {
+                h.query_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| names.contains(&l.as_str())) && !n.is_disabled())
+                    .unwrap_or_else(|| panic!("{case}: {names:?}"))
+                    .rect()
+            };
+            let copy = ["Copy", "Copy the selected messages"];
+            let all = [button(&["Save selection…"]), button(&copy), button(&["Cancel"])];
+            for r in all {
+                assert!(window.contains_rect(r) && r.bottom() <= feed.top() + 0.5, "{case}: {r:?} is over the conversation {feed:?} in {window:?}");
+            }
+            assert!(all.windows(2).all(|two| two[0].right() <= two[1].left() + 0.5), "{case}: the buttons overlap: {all:?}");
         }
     }
 }

@@ -40,6 +40,12 @@ pub enum AppCommand {
     /// The message the keyboard is in, copied or in a window of its own (`crate::message_actions`).
     CopyMessage,
     OpenMessage,
+    /// Starts or stops selecting messages, and what can be done with the ones selected
+    /// (`crate::selecting`).
+    SelectMessages,
+    SaveSelection,
+    CopySelection,
+    OpenSelection,
     /// The open project's rare actions, as its page's More menu has them.
     RenameProject,
     DuplicateProject,
@@ -58,8 +64,8 @@ pub enum AppCommand {
     SideChecks,
     /// Advanced mode's own tab (`crate::outline`).
     SideOutline,
-    /// The starred messages (`crate::stars`).
-    SideStarred,
+    /// The starred messages and the saved selections (`crate::selections`).
+    SideSaved,
     /// The keyboard to the next or the previous pane of a project's page (`crate::keys`).
     NextPane,
     PreviousPane,
@@ -323,7 +329,7 @@ pub(crate) fn toggle(app: &mut CraftApp) {
 /// Whether `c` opens a dialog. Turning Deep mode on may (it offers to get Ghidra).
 fn opens_dialog(app: &CraftApp, c: AppCommand) -> bool {
     match c {
-        AppCommand::Shortcuts | AppCommand::RenameProject | AppCommand::ProjectLimits | AppCommand::DeleteProject => true,
+        AppCommand::Shortcuts | AppCommand::RenameProject | AppCommand::ProjectLimits | AppCommand::DeleteProject | AppCommand::SaveSelection => true,
         AppCommand::ToggleDeep => !app.settings.deep_mode,
         _ => false,
     }
@@ -356,11 +362,11 @@ pub(crate) fn run_app_command(app: &mut CraftApp, ctx: &egui::Context, c: AppCom
             };
             app.set_ui_scale(ctx, to);
         }
-        AppCommand::SideOverview | AppCommand::SideChecks | AppCommand::SideStarred => {
+        AppCommand::SideOverview | AppCommand::SideChecks | AppCommand::SideSaved => {
             app.state.side_tab = match c {
                 AppCommand::SideOverview => SideTab::Overview,
                 AppCommand::SideChecks => SideTab::Checks,
-                _ => SideTab::Starred,
+                _ => SideTab::Saved,
             };
             panes::set_open(app, Pane::Side, true);
         }
@@ -376,6 +382,10 @@ pub(crate) fn run_app_command(app: &mut CraftApp, ctx: &egui::Context, c: AppCom
         AppCommand::StarMessage => crate::stars::star_focused(app),
         AppCommand::CopyMessage => crate::message_actions::copy_focused(app, ctx),
         AppCommand::OpenMessage => crate::message_actions::open_focused(app, ctx),
+        AppCommand::SelectMessages => crate::selecting::toggle(app, ctx),
+        AppCommand::SaveSelection => crate::selecting::ask_name(app),
+        AppCommand::CopySelection => crate::selecting::copy(app, ctx),
+        AppCommand::OpenSelection => crate::selecting::open_window(app, ctx),
         AppCommand::NextPane | AppCommand::PreviousPane => crate::keys::move_pane(app, ctx, c == AppCommand::NextPane),
         AppCommand::FindInFeed => crate::find::open(app, ctx),
         AppCommand::FocusPrompt => crate::project::focus_prompt(ctx),

@@ -57,6 +57,8 @@ pub mod report;
 mod requests_ui;
 pub mod samples;
 pub mod schema_form;
+pub mod selecting;
+pub mod selections;
 pub mod settings_ui;
 pub mod sidebar;
 pub mod slash;
@@ -90,6 +92,7 @@ pub const USED_ICONS: &[&str] = &[
     "app-window",
     "binary",
     "book-open",
+    "bookmark",
     "bot",
     "boxes",
     "braces",
@@ -145,6 +148,7 @@ pub const USED_ICONS: &[&str] = &[
     "list-end",
     "list-todo",
     "list-tree",
+    "locate",
     "lock",
     "message-circle-question",
     "message-square",
@@ -178,6 +182,7 @@ pub const USED_ICONS: &[&str] = &[
     "smartphone",
     "sparkles",
     "sprout",
+    "square-check",
     "star",
     "sun",
     "terminal",
@@ -713,6 +718,11 @@ pub struct CraftApp {
     pub follow_ups: follow_ups::FollowUps,
     /// Each project's starred messages, as read, with the changes on their way (`stars`).
     pub stars: stars::Stars,
+    /// Each project's saved selections, as read, with the changes on their way (`selections`).
+    pub selections: selections::Selections,
+    /// The messages being selected in the open project's conversation, while they are
+    /// (`selecting`).
+    pub selecting: Option<selecting::Selecting>,
     /// The conversation's outline in the side panel: its rows, filters and where it points the
     /// feed (`outline`).
     pub outline: outline::Outline,
@@ -756,7 +766,7 @@ pub struct CraftApp {
     pub asked: std::collections::HashMap<PathBuf, Vec<just_ask::Asked>>,
     /// Builds whose activity has a window of its own ([`activity_box::windows`]).
     pub activity_windows: Vec<activity_box::PoppedOut>,
-    /// Messages with a window of their own ([`message_window::windows`]).
+    /// Messages and selections of them with a window of their own ([`message_window::windows`]).
     pub message_windows: Vec<message_window::MessageWindow>,
     /// Every project's pinned builds, and whether they're running (read by `refresh_pins`).
     pub pins: Vec<pins::PinRow>,
@@ -968,6 +978,8 @@ impl CraftApp {
             rounds: Default::default(),
             follow_ups: Default::default(),
             stars: Default::default(),
+            selections: Default::default(),
+            selecting: None,
             outline: Default::default(),
             make_estimate: Default::default(),
             stall_after: project_side::STALL_AFTER,
@@ -1618,6 +1630,12 @@ impl CraftApp {
                 | craft_anything_engine::tools::star_tools::LIST_TOOL,
                 r,
             ) => self.star_done(job, params, r),
+            (
+                craft_anything_engine::tools::selection_tools::SAVE_TOOL
+                | craft_anything_engine::tools::selection_tools::EDIT_TOOL
+                | craft_anything_engine::tools::selection_tools::REMOVE_TOOL,
+                r,
+            ) => self.selection_done(job, params, r),
             // The tool changed the session's plugin list; take it, so saving settings keeps it.
             ("plugins_add" | "plugins_remove", Ok(_)) => {
                 if let Some(s) = self.engine.try_session() {
@@ -3101,6 +3119,7 @@ impl CraftApp {
     /// top (the palette, a dialog, Settings, the update window, the find bar) or go back home.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         panes::follow_page(self, ctx);
+        selecting::follow_page(self);
         keys::dispatch(self, ctx);
         // After the dispatcher: a two-step shortcut's Esc is its own.
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -3130,6 +3149,9 @@ impl CraftApp {
             } else if panes::close_over(self) {
                 // A pane open over the page in a narrow window goes, and the keyboard goes back to
                 // its tab; the screen under it stays.
+            } else if selecting::on(self) && !self.text_was_focused {
+                // Selecting messages stops; from the prompt box, only the box is left.
+                selecting::close(self, ctx);
             } else if !matches!(self.state.screen, Screen::Home | Screen::Workbench) && !self.text_was_focused {
                 // Back to Home, unless Esc was meant for a text field. egui has already let go of
                 // the field's focus this frame, so ask the last one; the field keeps its text,

@@ -1,5 +1,5 @@
 //! Starred messages (R2.14): a star on what the person or the builder said, to find it again under
-//! the side panel's Starred tab ([`show`]) and with the outline's Starred filter
+//! the side panel's Saved tab ([`show`]) and with the outline's Starred filter
 //! (`crate::outline`). The stars are the engine's (`workspace::stars`), kept in the project, so
 //! they outlive the app and the CLI and MCP change the same ones (`project_star_add`,
 //! `project_star_remove`, `project_stars_list`).
@@ -81,7 +81,7 @@ pub fn star_focused(app: &mut CraftApp) {
     app.set_star(&id, !on);
 }
 
-/// How many lines of a message a row of the Starred tab shows.
+/// How many lines of a message its row in the Saved tab shows.
 const ROW_LINES: usize = 2;
 /// More of a message than those lines hold in the widest panel: the rest isn't laid out.
 const ROW_CHARS: usize = 400;
@@ -93,14 +93,14 @@ fn row_id(root: &Path, n: u64) -> Id {
     Id::unique(("starred-row", root, n))
 }
 
-/// What was pressed in the Starred tab.
+/// What was pressed among the starred messages.
 enum Pressed {
     GoTo(FeedId),
     Open(FeedId),
     Unstar(FeedId),
 }
 
-/// The side panel's Starred tab: the starred messages in the conversation's order, each with who
+/// The starred messages in the side panel's Saved tab, in the conversation's order, each with who
 /// said it, when, and its first lines. Choosing one goes to it in the conversation; its two
 /// buttons open it in a window of its own and take its star off.
 pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
@@ -120,7 +120,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             widgets::working_since(ui, "Reading the conversation", None, None, None);
             return;
         }
-        ui.add(egui::Label::new(egui::RichText::new(tr("No starred messages yet.")).font(theme::semibold(theme::BODY))).wrap());
+        ui.add(egui::Label::new(tr("No starred messages yet.")).wrap());
         ui.add_space(theme::space::XS);
         let keys = crate::commands::keys(ui.ctx(), crate::palette::AppCommand::StarMessage).unwrap_or_default();
         let how = trf(
@@ -140,7 +140,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
                 // or to the tab when none does.
                 if matches!(p, Pressed::Unstar(_)) {
                     let next = rows.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| rows.get(j))).and_then(|e| e.id.number());
-                    focus = Some(next.map_or_else(|| crate::project_side::tab_focus_id(crate::state::SideTab::Starred), |n| row_id(&ws.root, n)));
+                    focus = Some(next.map_or_else(|| crate::project_side::tab_focus_id(crate::state::SideTab::Saved), |n| row_id(&ws.root, n)));
                 }
                 pressed = Some(p);
             }
@@ -224,7 +224,7 @@ fn starred_row(ui: &mut Ui, id: Id, e: &craft_anything_ai::rebuild::feed::FeedEn
 
 /// The start of a message, its first `chars` characters or so, on one line: without the marks for
 /// headings, lists, bold and code, which its row would show as they were typed.
-fn plain(text: &str, chars: usize) -> String {
+pub(crate) fn plain(text: &str, chars: usize) -> String {
     let mut out = String::new();
     let bare = |l: &str| -> String {
         let l = l.trim_start().trim_start_matches('#').trim();

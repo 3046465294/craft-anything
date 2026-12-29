@@ -110,6 +110,12 @@ pub enum Meaning {
     Queue,
     /// Marked by the person to find again (a starred message). Not a pinned build.
     Star,
+    /// Pick messages of a conversation, any of them.
+    Select,
+    /// What the person kept to find again: the starred messages and the saved selections.
+    Saved,
+    /// Show something where it is in the conversation.
+    InPlace,
     /// Open something in a window of its own (a message, a build's activity).
     OwnWindow,
     /// The conversation as a list of what was said and done.
@@ -135,7 +141,7 @@ pub enum Meaning {
 }
 
 impl Meaning {
-    pub const ALL: [Meaning; 50] = [
+    pub const ALL: [Meaning; 53] = [
         Meaning::Close,
         Meaning::Delete,
         Meaning::Fold,
@@ -175,6 +181,9 @@ impl Meaning {
         Meaning::Cards,
         Meaning::Queue,
         Meaning::Star,
+        Meaning::Select,
+        Meaning::Saved,
+        Meaning::InPlace,
         Meaning::OwnWindow,
         Meaning::Outline,
         Meaning::Ai,
@@ -230,6 +239,9 @@ impl Meaning {
             Meaning::Cards => "layout-grid",
             Meaning::Queue => "list-end",
             Meaning::Star => "star",
+            Meaning::Select => "square-check",
+            Meaning::Saved => "bookmark",
+            Meaning::InPlace => "locate",
             Meaning::OwnWindow => "picture-in-picture-2",
             Meaning::Outline => "list",
             Meaning::Ai => "brain",

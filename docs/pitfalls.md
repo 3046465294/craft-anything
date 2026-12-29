@@ -2013,3 +2013,9 @@ from a widget when a click lands elsewhere, as that widget is drawn. Taking a st
 the keyboard to the next row, which was drawn after it and gave it up at once, so nothing had it.
 Remember where it goes and call `request_focus` once everything that could give it up is drawn,
 and test it with the pointer, not only the keyboard.
+
+**A command's name longer than the shortcuts list.** Every command in the table is also a row of
+the keyboard shortcuts dialog, whose names don't wrap: at 200% in the smallest window about 36
+letters fit. "Show the starred messages and selections" ran past the dialog's edge. Keep a
+command's name that short, and run `the_widest_dialogs_fit_the_smallest_window_at_200_percent`
+after adding one.

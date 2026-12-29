@@ -101,6 +101,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
         // Closed, however it was: the website field is focused again when it next opens.
         ctx.data_mut(|d| {
             d.remove::<bool>(egui::Id::unique("website-dialog-focused"));
+            d.remove::<bool>(crate::selections::name_focused_id());
             d.insert_temp(egui::Id::unique("craft-modal-open"), false);
         });
         return;
@@ -250,6 +251,9 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                         Modal::Pin => crate::pins::pin_modal(app, ui, &mut close),
                         Modal::PinRename(root, id) => crate::pins::rename_modal(app, ui, root, *id, &mut close),
                         Modal::PinDelete(root, id) => crate::pins::delete_modal(app, ui, root, *id, &mut close),
+                        Modal::SelectionSave => crate::selecting::save_modal(app, ui, &mut close),
+                        Modal::SelectionRename(root, id) => crate::selections::rename_modal(app, ui, root, *id, &mut close),
+                        Modal::SelectionRemove(root, id) => crate::selections::remove_modal(app, ui, root, *id, &mut close),
                         Modal::Shortcuts => crate::keys::shortcuts_modal(ui, &mut close),
                         Modal::Requests => crate::requests_ui::list(app, ui, &mut close),
                         Modal::About => {

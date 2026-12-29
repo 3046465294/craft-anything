@@ -394,14 +394,14 @@ impl WorkbenchPane {
 }
 
 /// What a project's side panel shows (R2.14): how the build stands, each round's check, the
-/// starred messages, or (in Advanced mode) the conversation's outline.
+/// starred messages and saved selections, or (in Advanced mode) the conversation's outline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum SideTab {
     #[default]
     Overview,
     Checks,
     Outline,
-    Starred,
+    Saved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -477,6 +477,12 @@ pub enum Modal {
     PinRename(PathBuf, u32),
     /// Remove a pin? (Its copy can't be brought back.)
     PinDelete(PathBuf, u32),
+    /// A name for the messages being selected, to save them (`crate::selecting`).
+    SelectionSave,
+    /// A new name for a saved selection (project folder, its id).
+    SelectionRename(PathBuf, u32),
+    /// Remove a saved selection? (It can't be brought back.)
+    SelectionRemove(PathBuf, u32),
     /// The keyboard shortcuts, from the command table (`crate::commands`).
     Shortcuts,
 }
