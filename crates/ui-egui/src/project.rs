@@ -4031,7 +4031,10 @@ mod tests {
         };
         std::fs::write(ws.inbox_dir().join("q1.request.json"), serde_json::to_vec(&question).unwrap()).unwrap();
         assert!(!app.after_build(&ws.root, true, false));
-        assert_eq!(crate::follow_ups::held(&app, &ws.root), Some(crate::follow_ups::Held::Hold(craft_anything_engine::workspace::follow_ups::Hold::NeedsPerson)));
+        assert_eq!(
+            crate::follow_ups::held(&app, &ws.root),
+            Some(crate::follow_ups::Held::Hold(craft_anything_engine::workspace::follow_ups::Hold::NeedsPerson))
+        );
     }
 
     /// Pausing a run that was only waiting for a free build slot holds the queue as a pause does.

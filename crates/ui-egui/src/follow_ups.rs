@@ -202,8 +202,7 @@ impl CraftApp {
         // What "Needs you" shows for the open project, and any project's waiting requests on disk:
         // the open one's feed is empty while its conversation is still being read.
         let shown = self.workspace.as_ref().is_some_and(|w| w.root == root) && !crate::needs_you::pending(&self.state.feed).is_empty();
-        let needs_person =
-            shown || Workspace::open(root).is_ok_and(|ws| !craft_anything_engine::inbox::Inbox::new(ws.inbox_dir()).pending().is_empty());
+        let needs_person = shown || Workspace::open(root).is_ok_and(|ws| !craft_anything_engine::inbox::Inbox::new(ws.inbox_dir()).pending().is_empty());
         self.follow_ups.forget(root);
         // Only the person's own start by themselves; one an AI added waits for their "Send now".
         let list = items(self, root);

@@ -1591,6 +1591,32 @@ never started and the person was told it would. When an async change lands, chec
 depends on again (here: is the build still running?) and redo the decision the state change made
 without it (`after_build`, from the last build end), rather than trusting what held when it began.
 
+**A record of ours under a plain name in the project's root.** `rounds.json` and the build report
+were treated as ours by name alone, in a folder that also holds the person's and the builder's
+files, so a file of theirs with that name could be read, written over or deleted. Our records go in
+`inbox/`, and a file we write outside it is replaced only when its content says it is ours.
+
+**A tool that only saves something, which something else then runs.** `project_follow_up_add` wrote
+a file and so asked nothing, but the app started what it wrote as the person's request. Judge a
+tool by what its result sets off, record who asked, and start only what the person asked for.
+
+**An automatic start through the path of a pressed button.** That path brings the project on
+screen, opens a dialog when something is missing and shows the message before the start is known to
+work. What starts by itself changes no screen, opens no dialog, and shows only what happened.
+
+**A new choice under the pointer that pressed the last one.** When a list moves up as its first
+entry is answered, a double click answers the next one too. A choice that has just come to a place
+stays off for a moment there (`needs_you::just_shown`).
+
+**The same words in a live region twice.** A screen reader is told of a live node that changed or
+was added, so words said again on the same node are silent. Say them through `keys::Said`, which
+gives each time a node of its own. And `set_label` on a node with the `Label` role isn't read:
+plain text is named by its value, so set that.
+
+**A pane's margin wider than its line.** egui keeps a point for a pane's line, and at 200% a pixel
+of it is left unpainted, where the window's own background showed as a black line in the light
+theme. Paint under the panes, and look at a render at 200% as well as 100%.
+
 ## Agent tooling
 
 **A tool that loosens what the person allows took any caller's word.** `project_approvals_set`

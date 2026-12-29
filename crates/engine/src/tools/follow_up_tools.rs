@@ -89,7 +89,9 @@ fn project_follow_ups_list(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let p: ListParams = parse_params(params)?;
     let ws = open(&p.project)?;
     let items = follow_ups::list(&ws.root)?;
-    Ok(ToolOutput::Value(json!({"project": ws.root, "count": items.len(), "max": MAX_FOLLOW_UPS, "max_suggested": MAX_SUGGESTED_FOLLOW_UPS, "max_chars": MAX_FOLLOW_UP_CHARS, "follow_ups": items})))
+    Ok(ToolOutput::Value(
+        json!({"project": ws.root, "count": items.len(), "max": MAX_FOLLOW_UPS, "max_suggested": MAX_SUGGESTED_FOLLOW_UPS, "max_chars": MAX_FOLLOW_UP_CHARS, "follow_ups": items}),
+    ))
 }
 
 /// Who a call speaks for: an MCP client, or a CLI a coding agent Craft Anything started runs, is

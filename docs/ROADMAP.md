@@ -3304,6 +3304,18 @@ branch and merged into that one after review and green checks.
 - [ ] Try the whole redesign in the running app on Windows, macOS and Linux and with a screen
       reader, and the change list, next requests and sample requests with a real builder: so
       far it has only tests and rendered pictures
+- [x] Last review before release: a request an AI queues waits for the person's "Send now"; one that
+      starts by itself leaves the screen as it is, and a refused one leaves no message; a newly
+      shown approval's choices stay off for a moment; the rounds record is in `inbox/` and never
+      claims a person's file; the CLI prints the builder's words without its blocks — branch
+      `bugfix/r2.14-final-review`
+- [ ] Read a project's small records off the UI thread: the queued requests (`follow_ups::read`),
+      the suggested requests (`try_next::latest_round`), the rounds (`project_side::load_rounds`),
+      the stars (`stars::of`), and the project and its waiting questions when a build ends
+      (`after_build`)
+- [ ] The outline, the side panel and the find bar copy or go through the whole conversation on
+      every frame (`outline.rs`, `project_side.rs`, `find.rs`): keep what they need and update it
+      only when the conversation changes
 - [ ] Queue pictures and videos with a follow-up; start a queued follow-up without the desktop
       app (today only the app starts one when a build ends)
 

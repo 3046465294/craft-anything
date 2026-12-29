@@ -275,7 +275,11 @@ fn show_agent(io: &mut Io<'_>, e: &AgentEvent, words: &mut Shown) {
             }
             // A line of the program's own may come in the middle of what the builder says; the
             // turn's end is the end of it.
-            if matches!(e, AgentEvent::TurnDone { .. }) { words.end(io) } else { words.end_line(io) }
+            if matches!(e, AgentEvent::TurnDone { .. }) {
+                words.end(io)
+            } else {
+                words.end_line(io)
+            }
             match kind {
                 // A program's own stderr goes on stderr, on a line of its own where both reach one terminal.
                 rebuild::activity::LineKind::Output => errln!(io, "{line}"),

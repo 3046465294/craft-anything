@@ -309,7 +309,8 @@ fn an_older_project_without_rounds_opens_and_newer_or_broken_files_are_left_alon
 /// is theirs too.
 #[test]
 fn a_root_rounds_json_is_the_persons_file() {
-    let one = serde_json::to_value(RoundRecord { round: 1, ..OpenRound::check_only().finish(&project().1, RoundEnd::Stopped, None, &CancelToken::default()) }).unwrap();
+    let one = serde_json::to_value(RoundRecord { round: 1, ..OpenRound::check_only().finish(&project().1, RoundEnd::Stopped, None, &CancelToken::default()) })
+        .unwrap();
     let theirs = [
         br#"{"rounds": ["knockout", "final"]}"#.to_vec(),
         serde_json::to_vec(&serde_json::json!({"version": 1, "next_round": 1, "rounds": []})).unwrap(),
@@ -498,7 +499,7 @@ fn the_next_requests_are_hidden_from_the_words_shown_whole_or_half_written() {
     assert_eq!(shown_reply(&finished), "I made the change.");
     // As it streams, after the list closed: the block's opening line a few letters at a time.
     let listed = reply_with(&["Made the header blue."]);
-    for tail in ["[", "[n", "[ne", "[nex", "[next", "[next]", "[next]\n-", "[next]\n1.", "[next]\n- Add a fo","[next]\n- Add a footer\n[/ne"] {
+    for tail in ["[", "[n", "[ne", "[nex", "[next", "[next]", "[next]\n-", "[next]\n1.", "[next]\n- Add a fo", "[next]\n- Add a footer\n[/ne"] {
         let cut = format!("{listed}\n{tail}");
         assert_eq!(shown_streaming(&cut), "I made the change.", "{cut:?}");
     }
