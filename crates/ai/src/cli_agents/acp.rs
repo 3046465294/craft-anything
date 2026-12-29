@@ -17,9 +17,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -76,6 +75,11 @@ const PROTOCOL_VERSION: u64 = 1;
 /// enough for an agent to wind down the tool call it is in the middle of; short enough that Stop
 /// never leaves the chat waiting on an agent that has stopped listening.
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// Lines waiting to be written to the agent. Writing runs on its own thread (see [`write_input`]),
+/// so a full queue means the agent has stopped reading its input: the transport is treated as lost
+/// rather than letting lines pile up without bound.
+const INPUT_QUEUE_CAPACITY: usize = 128;
 
 /// The arguments that start `agent` in ACP mode, if it has one.
 pub fn acp_args(agent: &str) -> Option<&'static [&'static str]> {
@@ -760,7 +764,11 @@ fn finished(u: &Value, id: &str, tool: String) -> Option<AgentEvent> {
 /// The running agent and its protocol state, shared with the output reader.
 struct Shared {
     core: AcpCore,
-    stdin: Option<ChildStdin>,
+    /// Lines for the agent, written by the process's input thread ([`write_input`]). Queueing a
+    /// line never blocks, so the protocol-state lock is never held across a write an agent that
+    /// has stopped reading its input could stall forever — `poll` can always take the lock, check
+    /// the cancellation deadline and end the process.
+    input: Option<SyncSender<String>>,
     stderr: VecDeque<String>,
     approver: Option<Approver>,
     /// A write to the agent failed. Its message was settled then, and nothing more goes out or is
@@ -784,8 +792,12 @@ impl Shared {
             }
             match o {
                 Out::Send(line) => {
-                    let ok = self.stdin.as_mut().is_some_and(|s| s.write_all(format!("{line}\n").as_bytes()).and_then(|_| s.flush()).is_ok());
-                    if !ok {
+                    // Queued for the input thread, never written here: this runs under the
+                    // protocol-state lock, and a blocking write would keep `poll` from ever
+                    // reaching the cancellation deadline. A queue that is full (the agent has
+                    // stopped reading) or gone is a lost transport, settled like a failed write.
+                    let queued = self.input.as_ref().is_some_and(|input| input.try_send(line).is_ok());
+                    if !queued {
                         self.lose_transport(tx, busy);
                     }
                 }
@@ -820,7 +832,7 @@ impl Shared {
     /// running, since there is then no `TurnDone` to send.
     fn lose_transport(&mut self, tx: &Sender<AgentEvent>, busy: &Arc<AtomicBool>) {
         self.broken = true;
-        self.stdin = None;
+        self.input = None;
         if !busy.load(Ordering::SeqCst) {
             return;
         }
@@ -830,6 +842,23 @@ impl Shared {
             if let Out::Event(e) = o {
                 let _ = tx.send(e);
             }
+        }
+    }
+}
+
+/// Write queued lines to the agent's input, in order, on this process's own thread. A write may
+/// block for as long as the agent refuses to read; that must never hold the protocol-state lock,
+/// or `poll` could not check the cancellation deadline and end the process. A failed write loses
+/// the transport — unless this process has already been replaced or cleared, in which case its
+/// failure settles nothing: the turn it belonged to has already ended another way.
+fn write_input(mut stdin: impl Write, lines: Receiver<String>, shared: SharedRef, tx: Sender<AgentEvent>, busy: Arc<AtomicBool>, generation: u64) {
+    while let Ok(line) = lines.recv() {
+        if stdin.write_all(format!("{line}\n").as_bytes()).and_then(|_| stdin.flush()).is_err() {
+            let mut g = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(s) = g.as_mut().filter(|s| s.generation == generation) {
+                s.lose_transport(&tx, &busy);
+            }
+            return;
         }
     }
 }
@@ -911,6 +940,15 @@ impl AcpConversation {
                         None => error,
                     });
                 }
+            }
+            // The input failed before the turn was marked busy, so no error event settled it:
+            // waiting would only run out the deadline.
+            if self.input_lost() {
+                let error = craft_anything_evidence::ToolError::unavailable(format!("{} stopped taking messages.", display_for(&self.agent)));
+                return Err(match self.adapter.sign_in_fix() {
+                    Some(fix) => error.with_remediation(fix),
+                    None => error,
+                });
             }
             if started.elapsed() >= timeout {
                 return Err(self.model_metadata_timeout());
@@ -1042,7 +1080,10 @@ impl AcpConversation {
         }
         self.next_generation += 1;
         let generation = self.next_generation;
-        *self.lock() = Some(Shared { core, stdin: None, stderr: VecDeque::new(), approver: self.approver.clone(), broken: false, generation });
+        // The input queue exists before the process does, so a line the agent sends the moment it
+        // starts can already be answered; the queue is drained once the process is up.
+        let (input, lines) = std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+        *self.lock() = Some(Shared { core, input: Some(input), stderr: VecDeque::new(), approver: self.approver.clone(), broken: false, generation });
         let (shared, tx, busy) = (self.shared.clone(), self.tx.clone(), self.busy.clone());
         let shared_err = self.shared.clone();
         let tx_err = tx.clone();
@@ -1085,9 +1126,17 @@ impl AcpConversation {
             .spawn()?;
         let stdin = proc.take_stdin();
         self.proc = Some(proc);
+        // The input thread owns the pipe; without one (or without a thread to write on) the agent
+        // can't be spoken to, and the turn is settled as a lost transport instead of waiting.
+        let writing = stdin.is_some_and(|stdin| {
+            let (shared, tx, busy) = (self.shared.clone(), self.tx.clone(), self.busy.clone());
+            std::thread::Builder::new().name("acp-input".into()).spawn(move || write_input(stdin, lines, shared, tx, busy, generation)).is_ok()
+        });
         let mut g = self.lock();
-        if let Some(s) = g.as_mut() {
-            s.stdin = stdin;
+        if let Some(s) = g.as_mut().filter(|s| s.generation == generation) {
+            if !writing {
+                s.lose_transport(&self.tx, &self.busy);
+            }
             let outs = s.core.start();
             s.apply(outs, &self.shared, &self.tx, &self.busy);
         }
@@ -1135,16 +1184,34 @@ impl AcpConversation {
         }
     }
     fn send_prompt(&mut self, text: &str, retry: bool) {
-        if self.busy.swap(true, Ordering::SeqCst) {
-            let _ = self.tx.send(AgentEvent::Error {
-                message: "Still working on the last message.".into(),
-                remediation: Some("Wait for it to finish or press stop.".into()),
-                log: None,
-            });
-            return;
-        }
+        // The busy swap and the running check happen under the protocol-state lock, so losing the
+        // old process's input can't slip between them: a failure before this point settles nothing
+        // (no turn was running) and the replacement below takes the message; a failure after it
+        // settles this message, and the queue step at the end then skips it. Without the lock, a
+        // failure in the gap would settle the message and the replacement would still run it.
+        let running = {
+            let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.busy.swap(true, Ordering::SeqCst) {
+                let _ = self.tx.send(AgentEvent::Error {
+                    message: "Still working on the last message.".into(),
+                    remediation: Some("Wait for it to finish or press stop.".into()),
+                    log: None,
+                });
+                return;
+            }
+            let running = self.proc.as_mut().is_some_and(|p| !p.is_finished()) && !g.as_ref().is_some_and(|s| s.broken);
+            if !running {
+                // The old process's state goes now, before its replacement exists: its late output
+                // or input failure then finds nothing to settle, and can't end this message while
+                // the replacement is starting. The session it held stays the one to continue.
+                if let Some(session) = g.as_ref().and_then(|s| s.core.session_id()) {
+                    self.resume = Some(session);
+                }
+                *g = None;
+            }
+            running
+        };
         self.failure = None;
-        let running = self.proc.as_mut().is_some_and(|p| !p.is_finished()) && !self.input_lost();
         if !running {
             // A process still up whose input is gone is ended before its replacement starts.
             if let Some(old) = self.proc.take() {
@@ -2081,7 +2148,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
     #[test]
     fn a_failed_write_settles_the_message_once_and_stops_the_agent() {
         // No input to write to: the write fails the way a closed pipe does.
-        let mut s = Shared { core: prompting(), stdin: None, stderr: VecDeque::new(), approver: None, broken: false, generation: 1 };
+        let mut s = Shared { core: prompting(), input: None, stderr: VecDeque::new(), approver: None, broken: false, generation: 1 };
         let (tx, rx) = std::sync::mpsc::channel();
         let busy = Arc::new(AtomicBool::new(true));
         let cell: SharedRef = Arc::new(Mutex::new(None));
@@ -2109,6 +2176,56 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         let outs = c.transport_lost();
         assert!(outs.contains(&Out::TurnEnded));
         assert!(!c.failure.expect("typed").retryable(), "a ready session doesn't prove the message arrived");
+    }
+
+    /// An agent that has stopped reading its input blocks the write, not the conversation: the
+    /// cancellation deadline is still reached and settles the message, and the write's eventual
+    /// failure settles nothing a second time.
+    #[test]
+    fn a_blocked_input_write_does_not_block_the_cancellation_deadline() {
+        struct Blocked {
+            started: Option<Sender<()>>,
+            release: Receiver<()>,
+        }
+        impl Write for Blocked {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                }
+                let _ = self.release.recv();
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let mut c = AcpConversation::new("Scripted ACP", "gemini-cli", "unused".into(), Vec::new(), std::env::temp_dir(), mcp, None);
+        let mut core = prompting();
+        core.cancel_deadline = Some(Instant::now());
+        let (input, lines) = std::sync::mpsc::sync_channel(1);
+        *c.lock() = Some(Shared { core, input: Some(input.clone()), stderr: VecDeque::new(), approver: None, broken: false, generation: 1 });
+        c.busy.store(true, Ordering::SeqCst);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let (shared, tx, busy) = (c.shared.clone(), c.tx.clone(), c.busy.clone());
+            std::thread::spawn(move || write_input(Blocked { started: Some(started_tx), release: release_rx }, lines, shared, tx, busy, 1))
+        };
+        input.send("{}".into()).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(10)).expect("the write is under way and blocked");
+
+        let events = c.poll();
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::TurnDone { .. })).count(), 1, "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.starts_with("Stopped."))), "{events:?}");
+        assert!(!c.is_busy());
+
+        let _ = release_tx.send(());
+        writer.join().unwrap();
+        let late = c.poll();
+        assert!(!late.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. } | AgentEvent::Error { .. })), "settled twice: {late:?}");
     }
 
     /// A stand-in agent whose first process never answers the stopped prompt or its cancellation.
