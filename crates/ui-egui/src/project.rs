@@ -1709,18 +1709,28 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     // feed; in a narrow window they are folded, and open over the feed (`panes`).
     crate::panes::side(app, ui, page, |app, ui| side(app, ui, &ws));
     let waiting = app.open_run().filter(|r| r.is_running()).map(RebuildRun::waiting).unwrap_or_default();
-    let margin = crate::panes::clear_of_tabs(chat::PANE_MARGIN);
+    let roomy = crate::panes::clear_of_tabs(chat::PANE_MARGIN);
+    // What needs the person sits between the feed and the composer, at most its share of the
+    // pane, and gives way to the composer before the feed does (it scrolls inside itself).
+    let pending = crate::needs_you::pending(&app.state.feed);
+    // The smallest window at 200% has no height for what waits, with what answers it, and the
+    // prompt box as it usually is: the page's margins and the box give way then, and with no
+    // height even so, the feed keeps the whole card (`needs_you::Need`).
+    let slim = egui::Margin { top: theme::space::XXS as i8, bottom: theme::space::XXS as i8, ..roomy };
+    // Tight, the gap between two items is gap enough over the prompt box.
+    let gap_over_prompt = |tight: bool| if tight { 0.0 } else { chat::COMPOSER_GAP };
+    let region_need = crate::needs_you::need(ui.ctx(), &ws.root, &pending, column(app, ui.available_width() - roomy.sum().x, roomy.right).0);
+    let page_height = ui.available_height();
+    let most_for_region = |ctx: &egui::Context, tight: bool| {
+        let margin = if tight { slim } else { roomy };
+        (page_height - margin.sum().y - gap_over_prompt(tight) - theme::space::SM - least_composer(ctx, tight)).max(0.0)
+    };
+    let tight = !pending.is_empty() && most_for_region(ui.ctx(), false) < region_need.tight && most_for_region(ui.ctx(), true) >= region_need.tight;
+    let region_most = most_for_region(ui.ctx(), tight);
+    let (margin, composer_gap) = (if tight { slim } else { roomy }, gap_over_prompt(tight));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(t.canvas).inner_margin(margin)).show(ui, |ui| {
         let width = ui.available_width();
-        // The feed and the prompt box scroll, and a scroll area keeps `SCROLL_ROOM` beside its
-        // content for its bar: a column as wide as the page puts the bar in the page's right
-        // margin. Beside the side panel the margin holds it clear of where the panel's tab takes
-        // clicks; with the panel folded, its tab reaches further into the margin and the bar ran
-        // under it (the smallest window), so the column leaves what the margin can't. In a wide
-        // page it is centred as before.
-        let bar_room = (theme::SCROLL_ROOM - (f32::from(margin.right) - crate::panes::side_tab_reach(app))).max(0.0);
-        let max_w = (width - bar_room).clamp(0.0, 720.0);
-        let pad = ((width - max_w) / 2.0).min(width - bar_room - max_w).max(0.0);
+        let (max_w, pad) = column(app, width, margin.right);
         // The feed gets what the prompt box leaves; the box grows with its text, so its height
         // is measured each frame and used on the next. It keeps a few lines even when a tall
         // composer needs the room, and the composer scrolls instead.
@@ -1730,17 +1740,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let text_h = ui.data(|d| d.get_temp::<f32>(text_id)).unwrap_or_default();
         let available = ui.available_height().max(0.0);
         let min_feed = MIN_FEED_HEIGHT.min(available * 0.5);
-        let room_for_feed_and_composer = available - chat::COMPOSER_GAP - ui.spacing().item_spacing.y;
-        // Pinned plans, picture tiles and controls share the same height as the draft. Use
-        // their measured height so a draft cannot grow into space they already occupy.
-        let text_limit = room_for_feed_and_composer - min_feed - (comp_h - text_h);
+        let room_for_feed_and_composer = available - composer_gap - ui.spacing().item_spacing.y;
         // A pinned plan's steps get what's left after everything else, so in a small window they
         // scroll instead of pushing the prompt box's controls out of sight.
         let plan_shown = ui.data(|d| d.get_temp::<f32>(egui::Id::unique(PLAN_SHOWN))).unwrap_or(PLAN_HEIGHT);
-        // What needs the person sits between the feed and the composer, at most its share of the
-        // pane, and gives way to the composer before the feed does (it scrolls inside itself). Its
-        // height is measured each frame, like the composer's, and the feed gets the rest.
-        let pending = crate::needs_you::pending(&app.state.feed);
         // The builder's open questions, this project's only.
         let unknowns: Vec<String> = if app.facts.root == ws.root { app.facts.open_questions.clone() } else { Vec::new() };
         // What "Answer", "You decide" or a suggested next request wrote on the frame before goes
@@ -1774,6 +1777,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         {
             app.toast(tr("Nothing needs you right now."), false);
         }
+        // The region's height is measured each frame, like the composer's, and the feed gets the rest.
         let region_id = egui::Id::unique(("needs-you-height", &ws.root));
         // The prompt box itself (and what's above it in the composer) is never squeezed; the rows
         // under it scroll in the composer as before. Measured on the frame before, like `comp_h`.
@@ -1788,15 +1792,30 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             // With room for everything, what the feed can spare; in a small window, at least the
             // region's floor, taken from the feed, but never from the prompt box.
             let spare = room_for_feed_and_composer - comp_h - min_feed - region_gap;
-            let most = (room_for_feed_and_composer - comp_must - region_gap).max(0.0);
-            spare.max(crate::needs_you::floor().min(most)).min(share).min(most)
+            let most = if pending.is_empty() { (room_for_feed_and_composer - comp_must - region_gap).max(0.0) } else { region_most };
+            let cap = spare.max(crate::needs_you::floor().min(most)).min(share).min(most);
+            // What waits is never shown without what answers it: past its share if need be, or
+            // not here at all.
+            if pending.is_empty() {
+                cap
+            } else if most < region_need.tight {
+                0.0
+            } else {
+                cap.max(region_need.usual.min(most))
+            }
         };
+        // Pinned plans, picture tiles and controls share the same height as the draft. Use
+        // their measured height so a draft cannot grow into space they already occupy, nor into
+        // what a waiting request needs to be answered.
+        let kept = if pending.is_empty() { 0.0 } else { region_need.usual.min(region_cap) };
+        let text_limit = room_for_feed_and_composer - min_feed - kept - (comp_h - text_h);
         let region_h = if !needs_you { 0.0 } else { ui.data(|d| d.get_temp::<f32>(region_id)).unwrap_or(region_cap).min(region_cap) + region_gap };
         let limits = Room {
             pane: available,
             text: text_limit,
             plan: (room_for_feed_and_composer - min_feed - (comp_h - plan_shown)).max(0.0),
             plan_in_region: !pending.is_empty() && region_cap > 0.0,
+            tight,
         };
         // The feed keeps its few lines unless the prompt box and what needs the person need them.
         let feed_floor = if !needs_you { min_feed } else { min_feed.min(room_for_feed_and_composer - comp_must - region_h).max(0.0) };
@@ -1879,7 +1898,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             // The feed's content already ends with an item's gap: no second one before the region.
             ui.add_space(-ui.spacing().item_spacing.y);
         } else {
-            ui.add_space(chat::COMPOSER_GAP);
+            ui.add_space(composer_gap);
         }
         // Said whether or not the region shows, so its last words are heard when it goes.
         crate::needs_you::announce(ui, &ws.root, &pending);
@@ -1929,7 +1948,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 ui.ctx().request_discard("what needs the person changed height");
             }
             ui.data_mut(|d| d.insert_temp(region_id, out.height));
-            ui.add_space(chat::COMPOSER_GAP);
+            ui.add_space(composer_gap);
             if let Some((id, answer, shown)) = out.answer {
                 app.answer_request(&id, answer, shown);
             }
@@ -3220,6 +3239,36 @@ struct Room {
     plan: f32,
     /// Something needs the person: the plan is a line in that region instead.
     plan_in_region: bool,
+    /// What needs the person takes the height the prompt box usually has: one row of text and
+    /// slim padding.
+    tight: bool,
+}
+
+/// Where [`least_composer`] is kept, for the prompt box as it usually is and at its tightest.
+fn least_composer_key(tight: bool) -> egui::Id {
+    egui::Id::unique(("project-composer-least", tight))
+}
+
+/// The height the composer needs at the least beside a waiting request: with as many rows of text
+/// as an empty prompt box, and no plan over it (the region has it). Measured as it was last drawn;
+/// before it was drawn `tight`, a row and the padding less than usual.
+fn least_composer(ctx: &egui::Context, tight: bool) -> f32 {
+    let kept = |tight| ctx.data(|d| d.get_temp::<f32>(least_composer_key(tight)));
+    let usual = kept(false).unwrap_or(110.0);
+    if tight { kept(true).unwrap_or(usual - theme::leading(theme::BODY) - theme::space::XL) } else { usual }
+}
+
+/// The conversation's column in a page `width` wide between its margins (`right` the one by the
+/// side panel): how wide it is, and how far in it starts. The feed and the prompt box scroll, and
+/// a scroll area keeps `SCROLL_ROOM` beside its content for its bar: a column as wide as the page
+/// puts the bar in the page's right margin. Beside the side panel the margin holds it clear of
+/// where the panel's tab takes clicks; with the panel folded, its tab reaches further into the
+/// margin and the bar ran under it (the smallest window), so the column leaves what the margin
+/// can't. In a wide page it is centred.
+fn column(app: &CraftApp, width: f32, right: i8) -> (f32, f32) {
+    let bar_room = (theme::SCROLL_ROOM - (f32::from(right) - crate::panes::side_tab_reach(app))).max(0.0);
+    let max_w = (width - bar_room).clamp(0.0, 720.0);
+    (max_w, ((width - max_w) / 2.0).min(width - bar_room - max_w).max(0.0))
 }
 
 fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waiting: Option<&Note>, room: &Room) -> f32 {
@@ -3241,6 +3290,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
         }
         ui.add_space(theme::space::SM);
     }
+    let under_plan = ui.cursor().min.y;
     if let Some(n) = app.queue_position() {
         let line = if n == 1 {
             tr("Waiting for another build to finish: this one starts next.")
@@ -3269,7 +3319,11 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
         app.pausing.remove(root);
     }
     let pausing = running && open_root.is_some_and(|r| app.pausing.contains(&r));
-    let hint = if app.state.just_ask {
+    let rows = if room.tight { 1 } else { 2 };
+    let hint = if room.tight {
+        // One line has no room for an example.
+        if app.state.just_ask { tr("Ask about the build") } else { tr("Ask for a change") }
+    } else if app.state.just_ask {
         cannot_answer(app).unwrap_or_else(|| tr("Ask about the build, e.g. \"where are the latest files?\" Nothing changes and no build starts."))
     } else if running {
         tr("Add more info. The builder reads it at its next step.")
@@ -3312,8 +3366,8 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
             prompt_box::PromptBox {
                 name: "Ask for a change",
                 hint,
-                min_rows: 2,
-                viewport_height: prompt_box::ViewportHeight::Pane(room.pane),
+                min_rows: rows,
+                viewport_height: if room.tight { prompt_box::ViewportHeight::Tight } else { prompt_box::ViewportHeight::Pane(room.pane) },
                 text_height_limit: Some(room.text),
                 attach: Some(&attach_tip),
                 previews: &previews,
@@ -3349,7 +3403,16 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
         }
         // How far down the composer the prompt box ends: the part that is never squeezed.
         let bottom = ui.min_rect().bottom() - start;
-        ui.data_mut(|d| d.insert_temp(egui::Id::unique(PROMPT_BOX_BOTTOM), bottom));
+        let least = ui.min_rect().bottom() - under_plan - out.text_height + out.text_height.min(out.least_text_height);
+        let least_id = least_composer_key(room.tight);
+        let before = ui.data(|d| d.get_temp::<f32>(least_id));
+        ui.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(PROMPT_BOX_BOTTOM), bottom);
+            d.insert_temp(least_id, least);
+        });
+        if before.is_none_or(|b| (b - least).abs() > 0.5) {
+            ui.ctx().request_discard("the least the prompt box needs changed");
+        }
         // Like the x on a note: the last one waiting comes back into the box to be edited.
         if out.recall
             && let Some(note) = last_waiting

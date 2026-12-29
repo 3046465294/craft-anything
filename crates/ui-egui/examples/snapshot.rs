@@ -336,6 +336,41 @@ fn main() {
             },
         );
     }
+    // The same bar with the pointer on it at the side panel's tab: beside the open panel, and in the
+    // smallest window at 100% and 200%, where the panel is folded to its tab.
+    for (name, width, height, zoom) in
+        [("zz-scroll-bar-by-tab", w, h, 1.0), ("zz-scroll-bar-by-tab-smallest", 760.0, 520.0, 1.0), ("zz-scroll-bar-by-tab-200", 760.0, 520.0, 2.0)]
+    {
+        if !want(name) {
+            continue;
+        }
+        render_then(
+            &out,
+            name,
+            width,
+            height,
+            scale,
+            || {
+                let mut a = demo::app(demo::engine(Mode::Beginner, true));
+                demo::fill_project(&mut a);
+                a
+            },
+            move |harness| {
+                use egui_kittest::kittest::Queryable as _;
+                harness.ctx.set_zoom_factor(zoom);
+                for _ in 0..24 {
+                    harness.step();
+                }
+                let bar = harness.get_by_role_and_label(egui::accesskit::Role::ScrollBar, "Project feed").rect();
+                let tab = harness.get_by(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.ends_with("the side panel"))).rect();
+                harness.hover_at(egui::pos2(bar.center().x, tab.center().y.clamp(bar.top(), bar.bottom())));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                for _ in 0..12 {
+                    harness.step();
+                }
+            },
+        );
+    }
     // Notes sent while it builds, waiting under the conversation until the builder reads them.
     if want("project-notes") {
         render(&out, "project-notes", w, h, scale, || {
@@ -1172,18 +1207,56 @@ fn needs_you_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dy
     if want("zz-needs-you-smallest-spending") {
         render(out, "zz-needs-you-smallest-spending", 760.0, 520.0, scale, move || with(spending()));
     }
-    if want("zz-needs-you-smallest-200") {
+    // More than the region has room for: a long file with its Details open, a long command, and the
+    // spending limit's words; at the usual size, in the smallest window and at 200%.
+    let long_write = || {
+        let content: String = (1..=60).map(|i| format!("setting_{i} = \"value {i}\"\n")).collect();
+        let input = serde_json::json!({ "file_path": "~/.config/shop/settings.toml", "content": content });
+        Some(("Write ~/.config/shop/settings.toml, outside the project", serde_json::to_string_pretty(&input).unwrap_or_default(), Some("edit-outside")))
+    };
+    let long_command = || {
+        let packages: Vec<String> = (1..=40).map(|i| format!("package-{i}@1.{i}.0")).collect();
+        let input = serde_json::json!({ "command": format!("winget install {}", packages.join(" ")) });
+        Some(("Run a command: `winget install`", input.to_string(), Some("bash:winget")))
+    };
+    type Asks = fn() -> Option<(&'static str, String, Option<&'static str>)>;
+    for (name, width, height, zoom, asks, details) in [
+        ("zz-needs-you-smallest-200", 760.0, 520.0, 2.0, write as Asks, false),
+        ("zz-needs-you-long-details", w, h, 1.0, long_write, true),
+        ("zz-needs-you-long-details-200", w, h, 2.0, long_write, true),
+        ("zz-needs-you-long-details-smallest", 760.0, 520.0, 1.0, long_write, true),
+        ("zz-needs-you-long-details-smallest-200", 760.0, 520.0, 2.0, long_write, true),
+        ("zz-needs-you-long-command", w, h, 1.0, long_command, false),
+        ("zz-needs-you-long-command-smallest", 760.0, 520.0, 1.0, long_command, false),
+        ("zz-needs-you-smallest-200-spending", 760.0, 520.0, 2.0, spending, false),
+    ] {
+        if !want(name) {
+            continue;
+        }
         render_then(
             out,
-            "zz-needs-you-smallest-200",
-            760.0,
-            520.0,
+            name,
+            width,
+            height,
             scale,
-            move || with(write()),
-            |h| {
-                h.ctx.set_zoom_factor(2.0);
+            move || with(asks()),
+            move |h| {
+                use egui_kittest::kittest::Queryable as _;
+                h.ctx.set_zoom_factor(zoom);
                 for _ in 0..24 {
                     h.step();
+                }
+                if details
+                    && let Some(d) =
+                        h.query_by(|n| n.role() == egui::accesskit::Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Details")))
+                {
+                    // By keyboard: at 200% the line can start out of view.
+                    d.focus();
+                    h.step();
+                    h.key_press(egui::Key::Enter);
+                    for _ in 0..24 {
+                        h.step();
+                    }
                 }
             },
         );

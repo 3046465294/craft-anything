@@ -9,10 +9,14 @@
 //! space, and the plan is drawn above the prompt box as before.
 //!
 //! Its height is capped at [`SHARE`] of the centre pane; past that its own content scrolls, so the
-//! prompt box is never pushed out of the window. Nothing in it takes the keyboard by itself: what
-//! arrives is announced through a live region and reached with Tab, or with "Go to what needs
-//! you" in the command palette, and a choice acts only on a click, or on Enter or Space while the
-//! choice itself has focus. No key typed in a text field grants an approval.
+//! prompt box is never pushed out of the window. An open approval's choices don't scroll away: only
+//! what it asks does, between its title and its choices, and in the smallest window the prompt box
+//! and the entry's own margins give way for them ([`Need`]).
+//!
+//! Nothing in it takes the keyboard by itself: what arrives is announced through a live region and
+//! reached with Tab, or with "Go to what needs you" in the command palette, and a choice acts only
+//! on a click, or on Enter or Space while the choice itself has focus. No key typed in a text
+//! field grants an approval.
 
 use crate::i18n::{tr, trf};
 use crate::icons::Meaning;
@@ -273,21 +277,104 @@ fn lower_first(s: &str) -> String {
 /// The three choices of an approval, the same on its card and in the region: the answer and what
 /// the feed then says. They wrap onto more lines when a language's words don't fit on one.
 pub fn choices(ui: &mut Ui, r: &Request) -> Option<(String, Answer, String)> {
+    choices_sized(ui, r, theme::ControlSize::Medium, "Always for this project")
+}
+
+/// [`choices`] in small controls. Where a language's words don't fit on two lines, "Always for this
+/// project" shows its first word, and keeps the whole of it as its name and tooltip.
+fn small_choices(ui: &mut Ui, r: &Request) -> Option<(String, Answer, String)> {
+    let size = theme::ControlSize::Small;
+    let always = "Always for this project";
+    let width = |label: &'static str| widgets::Button::new(widgets::ButtonKind::Secondary, label).size(size).width(ui);
+    let (once, whole, no, gap) = (width("Allow once"), width(always), width("Don't allow"), ui.spacing().item_spacing.x);
+    let two_lines = (once + gap + whole).min(whole + gap + no) <= ui.available_width();
+    choices_sized(ui, r, size, if r.action.is_some() && !two_lines { "Always" } else { always })
+}
+
+fn choices_sized(ui: &mut Ui, r: &Request, size: theme::ControlSize, always: &'static str) -> Option<(String, Answer, String)> {
+    use widgets::ButtonKind::{Primary, Secondary};
     let mut out = None;
     ui.horizontal_wrapped(|ui| {
-        if widgets::primary(ui, "Allow once").clicked() {
+        if ui.add(widgets::Button::new(Primary, "Allow once").size(size)).clicked() {
             out = Some((r.id.clone(), Answer { allow: Some(true), ..Default::default() }, tr("Allowed once")));
         }
         // An approval with no kind of action (going past a spending limit) has nothing to
         // remember for the project, so it's only allowed once.
-        if r.action.is_some() && widgets::secondary(ui, None, "Always for this project").clicked() {
-            out = Some((r.id.clone(), Answer { allow: Some(true), always: true, ..Default::default() }, tr("Allowed for this project")));
+        if r.action.is_some() {
+            let button = ui.add(widgets::Button::new(Secondary, always).size(size));
+            let whole = tr("Always for this project");
+            let button = if tr(always) == whole {
+                button
+            } else {
+                ui.ctx().accesskit_node_builder(button.id, |n| n.set_label(whole.clone()));
+                button.on_hover_text(whole)
+            };
+            if button.clicked() {
+                out = Some((r.id.clone(), Answer { allow: Some(true), always: true, ..Default::default() }, tr("Allowed for this project")));
+            }
         }
-        if widgets::secondary(ui, None, "Don't allow").clicked() {
+        if ui.add(widgets::Button::new(Secondary, "Don't allow").size(size)).clicked() {
             out = Some((r.id.clone(), Answer { allow: Some(false), ..Default::default() }, tr("Not allowed")));
         }
     });
     out
+}
+
+/// The height the region needs, frame and all, to show the most urgent thing it holds and what
+/// answers it: with less than `tight`, nothing useful would show.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Need {
+    /// An approval's title, three lines of what it asks, its risk and its choices.
+    pub usual: f32,
+    /// The same with small controls and slim margins, one line of what it asks and its risk
+    /// further down with the rest.
+    pub tight: f32,
+}
+
+/// What [`Need`] is for the first of `pending`, in a region `width` wide.
+pub fn need(ctx: &egui::Context, root: &std::path::Path, pending: &[Pending], width: f32) -> Need {
+    let of = |p: &Pending, tight: bool| {
+        let fixed = ctx.data(|d| d.get_temp::<f32>(fixed_key(root, &p.id, tight, width))).unwrap_or_else(|| first_guess(tight));
+        margins(tight) + fixed + least_body(tight)
+    };
+    match pending.first() {
+        // One quiet line.
+        None => Need { usual: widgets::control_height(), tight: widgets::control_height() },
+        Some(p) if p.request.kind == RequestKind::Approval => Need { usual: of(p, false), tight: of(p, true) },
+        // A question's own controls can be many: they scroll.
+        Some(_) => Need { usual: floor(), tight: margins(true) + first_guess(true) },
+    }
+}
+
+/// How much of what an approval asks shows over its choices, at the least.
+fn least_body(tight: bool) -> f32 {
+    if tight { theme::leading(theme::SMALL) } else { theme::leading(theme::BODY) * 3.0 }
+}
+
+/// An entry's height without the part that scrolls, before it was first drawn.
+fn first_guess(tight: bool) -> f32 {
+    let (size, text) = if tight { (theme::ControlSize::Small, theme::SMALL) } else { (theme::ControlSize::Medium, theme::BODY) };
+    // The title, the choices and, with room, the risk between them.
+    theme::leading(text) + size.height() + if tight { theme::space::SM } else { theme::leading(theme::SMALL) + theme::space::XXL }
+}
+
+/// Where an entry's height without the part that scrolls is kept, measured as it was drawn.
+fn fixed_key(root: &std::path::Path, id: &FeedId, tight: bool, width: f32) -> egui::Id {
+    key(root, "fixed").with((id, tight, width.round() as i32))
+}
+
+/// The room inside the region's frame, over and under its content.
+fn frame(tight: bool, t: &Tokens) -> egui::Frame {
+    let pad = if tight { theme::pad::CHIP } else { theme::pad::ROW };
+    egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(FRAME_EDGE, t.accent)).corner_radius(t.r_lg()).inner_margin(pad).shadow(t.shadow_md)
+}
+
+const FRAME_EDGE: f32 = 1.5;
+
+/// The height [`frame`] takes over and under what is in it.
+fn margins(tight: bool) -> f32 {
+    let pad = if tight { theme::pad::CHIP } else { theme::pad::ROW };
+    pad.sum().y + FRAME_EDGE * 2.0
 }
 
 /// Where the region's state is kept, per project.
@@ -525,9 +612,10 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
     if shown < 1.0 {
         ctx.request_repaint();
     }
-    let frame =
-        egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(1.5, t.accent)).corner_radius(t.r_lg()).inner_margin(theme::pad::ROW).shadow(t.shadow_md);
-    let margins = frame.total_margin().sum().y;
+    // With too little height for the usual entry, a tighter one, so its choices still show.
+    let need = need(&ctx, root, pending, width);
+    let tight = max_height + 0.5 < need.usual;
+    let margins = margins(tight);
     // The slide moves the drawing, never the layout: the region takes its whole height from the
     // first frame, and what's drawn eases up into it from below.
     let last = ctx.data(|d| d.get_temp::<f32>(key(root, "height"))).unwrap_or(max_height);
@@ -540,28 +628,54 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
     let snap_id = key(root, "snap");
     let shown_room = ctx.data(|d| d.get_temp::<f32>(snap_id)).filter(|s| *s <= room).unwrap_or(room);
     let mut cuts: Vec<f32> = Vec::new();
-    frame.show(&mut inner, |ui| {
+    // How many wait, and the plan's line, go over the first request where that leaves it the height
+    // it needs (and an opened plan a few of its steps), else under the requests.
+    let mut lead_h = 0.0;
+    if pending.len() > 1 {
+        lead_h += theme::leading(theme::LABEL) + theme::space::MD;
+    }
+    if plan.is_some() {
+        lead_h += widgets::control_height() + theme::space::LG;
+    }
+    let steps_room = room - lead_h - (need.usual - margins);
+    let lead_first = !tight && steps_room >= if plan.is_some() { theme::leading(theme::BODY) * 2.0 } else { 0.0 };
+    let lead = |ui: &mut Ui, steps_room: f32, cuts: &mut Vec<f32>| -> bool {
+        if pending.len() > 1 {
+            widgets::caption(ui, &trf("Needs you: {n} waiting, the oldest first", &[("n", &pending.len().to_string())]));
+            ui.add_space(theme::space::XS);
+            cuts.push(ui.min_rect().bottom());
+        }
+        let Some(p) = &plan else { return false };
+        let fold = plan_line(ui, root, p, steps_room, &t);
+        cuts.push(ui.min_rect().bottom());
+        fold
+    };
+    frame(tight, &t).show(&mut inner, |ui| {
         ui.set_width(ui.available_width());
         let shown = scroll(shown_room).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if pending.len() > 1 {
-                widgets::caption(ui, &trf("Needs you: {n} waiting, the oldest first", &[("n", &pending.len().to_string())]));
-                ui.add_space(theme::space::XS);
-                cuts.push(ui.min_rect().bottom());
-            }
-            if let Some(p) = plan {
-                out.fold_plan = plan_line(ui, root, &p, &t);
-                cuts.push(ui.min_rect().bottom());
-                ui.add_space(theme::space::SM);
+            // Where the keyboard went inside an entry's own scrolling part.
+            let mut reached: Option<Rect> = None;
+            if lead_first {
+                out.fold_plan = lead(ui, steps_room, &mut cuts);
+                if plan.is_some() {
+                    ui.add_space(theme::space::SM);
+                }
             }
             for (i, p) in pending.iter().enumerate() {
                 if i > 0 {
                     ui.add_space(theme::space::SM);
                     widgets::divider(ui);
                 }
+                // The first shows whole under what is over it; a later one, once scrolled to.
+                let above = if i == 0 { ui.cursor().top() - ui.min_rect().top() } else { 0.0 };
                 ui.push_id(("needs-you entry", &p.id), |ui| {
                     let asked = Asked::of(&p.request, effects);
                     let state = EntryState {
+                        room: (room - above).max(0.0),
+                        tight,
+                        width,
+                        reached: &mut reached,
                         first: i == 0,
                         focus: focus.as_ref() == Some(&Focus::Entry(p.id.clone())),
                         sending: sending(&p.request.id),
@@ -572,6 +686,11 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
                         out.answer = Some(a);
                     }
                 });
+            }
+            if !lead_first && (pending.len() > 1 || plan.is_some()) {
+                ui.add_space(theme::space::SM);
+                widgets::divider(ui);
+                out.fold_plan = lead(ui, f32::INFINITY, &mut cuts);
             }
             // Less urgent: one line under the requests, which opens in place.
             if !open_questions.is_empty() {
@@ -587,12 +706,20 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
                 out.queued = queued_requests(ui, root, q, focus == Some(Focus::Queued), &mut cuts, &t);
                 cuts.push(ui.min_rect().bottom());
             }
-            bring_focus_into_view(ui);
+            match reached {
+                Some(r) => ui.scroll_to_rect(r, None),
+                None => {
+                    bring_focus_into_view(ui);
+                }
+            }
         });
         // Measured from the top of what shows, wherever it is scrolled to.
         let view_top = shown.inner_rect.top();
-        let whole =
-            if shown.content_size.y > room + 0.5 { cuts.iter().map(|y| y - view_top).filter(|h| *h > 0.0 && *h <= room).fold(0.0_f32, f32::max) } else { room };
+        let whole = if shown.content_size.y > room + 0.5 {
+            cuts.iter().map(|y| y - view_top).filter(|h| *h > 0.0 && *h <= room + 0.5).fold(0.0_f32, f32::max).min(room)
+        } else {
+            room
+        };
         let whole = if whole > 0.0 { whole } else { room };
         if (whole - shown_room).abs() > 0.5 {
             ctx.data_mut(|d| d.insert_temp(snap_id, whole));
@@ -604,13 +731,28 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
 }
 
 /// A control in the region that the keyboard just reached is brought into view; Tab alone
-/// doesn't scroll an area.
-fn bring_focus_into_view(ui: &mut Ui) {
-    if let Some(f) = ui.memory(|m| m.focused())
-        && let Some(r) = ui.ctx().read_response(f).filter(egui::Response::gained_focus)
-        && ui.min_rect().contains_rect(r.rect)
-    {
-        ui.scroll_to_rect(r.rect, None);
+/// doesn't scroll an area. Whether one was.
+fn bring_focus_into_view(ui: &mut Ui) -> bool {
+    let gained = ui.memory(|m| m.focused()).and_then(|f| ui.ctx().read_response(f)).filter(egui::Response::gained_focus).map(|r| r.rect);
+    let here = gained.filter(|r| ui.min_rect().contains_rect(*r));
+    if let Some(r) = here {
+        ui.scroll_to_rect(r, None);
+    }
+    here.is_some()
+}
+
+/// Keeps `head` at the top of the area it scrolls in while what it opened unfolds under it, so the
+/// person sees what they opened. `opened`: this frame's press opened it; `openness`: how far it is.
+fn follow_unfolding(ui: &Ui, head: Rect, id: egui::Id, opened: bool, openness: f32) {
+    let id = id.with("unfolding");
+    if opened {
+        ui.data_mut(|d| d.insert_temp(id, true));
+    }
+    if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+        ui.scroll_to_rect(head, Some(egui::Align::TOP));
+        if !opened && openness >= 1.0 {
+            ui.data_mut(|d| d.remove::<bool>(id));
+        }
     }
 }
 
@@ -647,15 +789,27 @@ struct EntryState<'a> {
     sending: bool,
     /// The words typed to answer a question.
     draft: &'a mut String,
-    /// Where each of its rows ends, so the region can end on a whole row.
+    /// Where it can end whole, so the region can end there.
     cuts: &'a mut Vec<f32>,
+    /// The height the region can show of it at once.
+    room: f32,
+    /// Small controls and slim margins: there is no height for the usual ones ([`Need`]).
+    tight: bool,
+    /// The region's width, which its measured height is kept by.
+    width: f32,
+    /// Set to the part to bring into view when the keyboard went inside an approval's own
+    /// scrolling part.
+    reached: &'a mut Option<Rect>,
 }
 
 /// One request: a disclosure with its title (the first is open). Under an approval, what exactly
-/// is asked (once), the rest of what the request says ([`body`]), what it does, its risk and the
-/// three choices; under a question, its details and its answers.
+/// is asked and does ([`what_is_asked`]), which scrolls by itself when it is long, so the risk and
+/// the three choices under it stay in view; under a question, its details and its answers.
 fn entry(ui: &mut Ui, root: &std::path::Path, p: &Pending, asked: Asked, e: EntryState, t: &Tokens) -> Option<(String, Answer, String)> {
-    let EntryState { first, focus, sending, draft, cuts } = e;
+    let EntryState { first, focus, sending, draft, cuts, room, tight, width, reached } = e;
+    if tight {
+        ui.spacing_mut().item_spacing.y = theme::space::XXS;
+    }
     let r = &p.request;
     let approval = r.kind == RequestKind::Approval;
     let open_id = key(root, "open").with(&p.id);
@@ -664,7 +818,7 @@ fn entry(ui: &mut Ui, root: &std::path::Path, p: &Pending, asked: Asked, e: Entr
     }
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(first);
     let title = if approval { title(r, asked) } else { r.title.clone() };
-    let head = disclosure(ui, &title, open, None, t);
+    let (head, cut) = disclosure(ui, &title, open, if tight { Line::Tight } else { Line::Title }, t);
     cuts.push(head.rect.bottom());
     // The exact command, file or address, once: under the title, unless the title says it.
     let what = subject(r).filter(|what| approval && !title.contains(what.as_str()));
@@ -682,7 +836,12 @@ fn entry(ui: &mut Ui, root: &std::path::Path, p: &Pending, asked: Asked, e: Entr
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(first);
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), open_id.with("fold"), open);
     state.set_open(open);
+    follow_unfolding(ui, head.rect, open_id, open && (head.clicked() || focus), state.openness(ui.ctx()));
     let mut out = None;
+    // The height of the part that scrolls, once the approval is all the way open.
+    let mut scrolling: Option<f32> = None;
+    let fixed_id = fixed_key(root, &p.id, tight, width);
+    let fixed = ui.data(|d| d.get_temp::<f32>(fixed_id));
     state.show_body_unindented(ui, |ui| {
         if !approval {
             if !r.detail.is_empty() {
@@ -697,63 +856,159 @@ fn entry(ui: &mut Ui, root: &std::path::Path, p: &Pending, asked: Asked, e: Entr
             cuts.push(ui.min_rect().bottom());
             return;
         }
-        if let Some(what) = what {
+        // What is asked scrolls in what the title, the risk and the choices leave.
+        let most = (room - fixed.unwrap_or_else(|| first_guess(tight))).max(least_body(tight));
+        let long_id = open_id.with("long");
+        let details_id = open_id.with("details");
+        let long = ui.data(|d| d.get_temp::<bool>(long_id)).unwrap_or(false);
+        // The keyboard on its title or on Details scrolls it with the arrow keys: nothing else in
+        // it takes the keyboard.
+        let on = ui.data(|d| d.get_temp::<egui::Id>(details_id)).into_iter().chain([head.id]).find(|id| long && ui.memory(|m| m.has_focus(*id)));
+        let by = on.map_or(0.0, |id| scroll_keys(ui, id, most));
+        let area = ui
+            .scope(|ui| {
+                // Room beside it for its bar only when it has one, so short ones keep their width.
+                if !long {
+                    ui.spacing_mut().scroll.floating_allocated_width = 0.0;
+                }
+                // Over a line or two, a thumb as long as elsewhere would run past their end.
+                let thumb = &mut ui.spacing_mut().scroll.handle_min_length;
+                *thumb = thumb.min(most / 2.0);
+                // A fade as tall as the only line would dim its words; the bar says there is more.
+                if tight {
+                    ui.spacing_mut().scroll.fade.strength = 0.0;
+                }
+                egui::ScrollArea::vertical()
+                    .named(tr("What is asked"))
+                    .id_salt("what is asked")
+                    .min_scrolled_height(0.0)
+                    .max_height(most)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if by != 0.0 {
+                            ui.scroll_with_delta(Vec2::new(0.0, by));
+                        }
+                        let details = what_is_asked(ui, p, asked, Words { title: &title, cut, subject: what.as_deref(), tight }, t);
+                        if let Some(id) = details {
+                            ui.data_mut(|d| d.insert_temp(details_id, id));
+                        }
+                        bring_focus_into_view(ui)
+                    })
+            })
+            .inner;
+        // egui gives the viewport from before it shrank to a shorter content.
+        scrolling = Some(area.content_size.y.min(area.inner_rect.height()));
+        if area.inner {
+            *reached = Some(area.inner_rect);
+        }
+        let now_long = area.content_size.y > area.inner_rect.height() + 0.5;
+        if now_long != long {
+            ui.data_mut(|d| d.insert_temp(long_id, now_long));
+            ui.ctx().request_discard("what an approval asks no longer fits, or fits again");
+        }
+        if !tight {
             ui.add_space(theme::space::XS);
-            egui::Frame::new().fill(t.code_bg).stroke(egui::Stroke::new(1.0, t.card_border)).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(
-                ui,
-                |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(what).font(theme::mono(theme::CODE)).color(t.text)).wrap());
-                },
-            );
+            risk_line(ui, asked.risk(), t);
+            ui.add_space(theme::space::SM);
         }
-        // Everything else the request says, so nothing is allowed on less than its card shows:
-        // plain words as they are, an action's whole input under Details.
-        match body(r) {
-            Body::Nothing => {}
-            Body::Words(words) => {
-                ui.add_space(theme::space::XS);
-                ui.add(egui::Label::new(RichText::new(words).color(t.text)).wrap());
-            }
-            Body::Details(input) => {
-                ui.add_space(theme::space::XS);
-                let header = egui::CollapsingHeader::new(RichText::new(tr("Details")).color(t.text_dim).size(theme::SMALL))
-                    .id_salt(("needs-you details", &p.id))
-                    .icon(widgets::disclosure_icon)
-                    .show_unindented(ui, |ui| {
-                        egui::Frame::new()
-                            .fill(t.code_bg)
-                            .stroke(egui::Stroke::new(1.0, t.card_border))
-                            .corner_radius(t.r_sm())
-                            .inner_margin(theme::pad::CHIP)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(egui::Label::new(RichText::new(input).font(theme::mono(theme::CODE)).color(t.text)).wrap());
-                            });
-                    });
-                // egui's header shows no keyboard focus of its own; named with the request, so
-                // each approval's Details can be told apart.
-                widgets::focus_ring(ui, &header.header_response, header.header_response.rect);
-                let name = trf("Details: {request}", &[("request", &title)]);
-                ui.ctx().accesskit_node_builder(header.header_response.id, |n| n.set_label(name));
-            }
-        }
-        ui.add_space(theme::space::XS);
-        cuts.push(ui.min_rect().bottom());
-        ui.add(egui::Label::new(RichText::new(asked.sentence()).color(t.text)).wrap());
-        cuts.push(ui.min_rect().bottom());
-        ui.add_space(theme::space::XS);
-        risk_line(ui, asked.risk(), t);
-        cuts.push(ui.min_rect().bottom());
-        ui.add_space(theme::space::SM);
         if sending {
             ui.label(RichText::new(tr("Sending your answer…")).color(t.text_dim));
             ui.disable();
         }
-        out = choices(ui, r);
+        out = if tight { small_choices(ui, r) } else { choices(ui, r) };
         cuts.push(ui.min_rect().bottom());
     });
+    // What the entry takes besides the part that scrolls, for the next frame's share of the room.
+    if let Some(body) = scrolling.filter(|_| state.openness(ui.ctx()) >= 1.0) {
+        let now = ui.min_rect().height() - body;
+        if fixed.is_none_or(|f| (f - now).abs() > 0.5) {
+            ui.data_mut(|d| d.insert_temp(fixed_id, now));
+            ui.ctx().request_discard("an approval's title, risk and choices changed height");
+        }
+    }
     out
+}
+
+/// How far Up, Down, Page Up and Page Down move what scrolls `page` high while `id` has the
+/// keyboard, which keeps those keys to itself then; Tab goes on as usual.
+fn scroll_keys(ui: &Ui, id: egui::Id, page: f32) -> f32 {
+    ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+    let pressed = |back, on| ui.input(|i| f32::from(i8::from(i.key_pressed(back)) - i8::from(i.key_pressed(on))));
+    pressed(egui::Key::ArrowUp, egui::Key::ArrowDown) * theme::leading(theme::BODY) + pressed(egui::Key::PageUp, egui::Key::PageDown) * page * 0.9
+}
+
+/// What [`what_is_asked`] shows besides the request itself.
+struct Words<'a> {
+    title: &'a str,
+    /// The title was cut short over it, so it is said whole here.
+    cut: bool,
+    /// The exact command, file or address.
+    subject: Option<&'a str>,
+    tight: bool,
+}
+
+/// What an approval asks, whole: what exactly, everything else the request says, what it does, and
+/// where there is no height for it under this, its risk. Returns its Details disclosure, if any.
+fn what_is_asked(ui: &mut Ui, p: &Pending, asked: Asked, w: Words, t: &Tokens) -> Option<egui::Id> {
+    ui.set_width(ui.available_width());
+    let code = |ui: &mut Ui, text: &str| {
+        egui::Frame::new().fill(t.code_bg).stroke(egui::Stroke::new(1.0, t.card_border)).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(
+            ui,
+            |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(text).font(theme::mono(theme::CODE)).color(t.text)).wrap());
+            },
+        );
+    };
+    if w.cut {
+        ui.add(egui::Label::new(RichText::new(w.title).color(t.text)).wrap());
+    }
+    if let Some(what) = w.subject {
+        if w.tight {
+            // One line of height: the words, without a box around them.
+            ui.add(egui::Label::new(RichText::new(what).font(theme::mono(theme::CODE)).color(t.text)).wrap());
+        } else {
+            ui.add_space(theme::space::XS);
+            code(ui, what);
+        }
+    }
+    // Everything else the request says, so nothing is allowed on less than its card shows: plain
+    // words as they are, an action's whole input under Details.
+    let mut details = None;
+    match body(&p.request) {
+        Body::Nothing => {}
+        Body::Words(words) => {
+            ui.add_space(theme::space::XS);
+            ui.add(egui::Label::new(RichText::new(words).color(t.text)).wrap());
+        }
+        Body::Details(input) => {
+            if w.tight {
+                // As tall as the line there is room for.
+                ui.spacing_mut().interact_size.y = least_body(true);
+                ui.spacing_mut().button_padding.y = 0.0;
+            } else {
+                ui.add_space(theme::space::XS);
+            }
+            let header = egui::CollapsingHeader::new(RichText::new(tr("Details")).color(t.text_dim).size(theme::SMALL))
+                .id_salt(("needs-you details", &p.id))
+                .icon(widgets::disclosure_icon)
+                .show_unindented(ui, |ui| code(ui, input));
+            let head = &header.header_response;
+            // egui's header shows no keyboard focus of its own; named with the request, so
+            // each approval's Details can be told apart.
+            widgets::focus_ring(ui, head, head.rect);
+            let name = trf("Details: {request}", &[("request", w.title)]);
+            ui.ctx().accesskit_node_builder(head.id, |n| n.set_label(name));
+            follow_unfolding(ui, head.rect, head.id, head.clicked() && header.openness < 0.5, header.openness);
+            details = Some(head.id);
+        }
+    }
+    ui.add_space(theme::space::XS);
+    ui.add(egui::Label::new(RichText::new(asked.sentence()).color(t.text)).wrap());
+    if w.tight {
+        risk_line(ui, asked.risk(), t);
+    }
+    details
 }
 
 /// A question's answers, the same wherever it's answered: its choices, and the words it asks for
@@ -825,7 +1080,7 @@ fn unknowns(ui: &mut Ui, root: &std::path::Path, questions: &[String], focus: bo
     let open_id = key(root, "unknowns-open");
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let words = if questions.len() == 1 { tr("1 open question") } else { trf("{n} open questions", &[("n", &questions.len().to_string())]) };
-    let head = disclosure(ui, &words, open, Some(Meaning::Question.icon()), t);
+    let (head, _) = disclosure(ui, &words, open, Line::Quiet(Meaning::Question.icon()), t);
     if focus {
         head.request_focus();
         head.scroll_to_me(None);
@@ -928,7 +1183,7 @@ fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool,
     let open_id = key(root, "queued-open");
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let words = trf("Queued ({n})", &[("n", &q.items.len().to_string())]);
-    let head = disclosure(ui, &words, open, Some(Meaning::Queue.icon()), t);
+    let (head, _) = disclosure(ui, &words, open, Line::Quiet(Meaning::Queue.icon()), t);
     if focus {
         head.request_focus();
         head.scroll_to_me(None);
@@ -1047,35 +1302,52 @@ fn risk_line(ui: &mut Ui, risk: Option<Risk>, t: &Tokens) {
     });
 }
 
+/// How a [`disclosure`]'s words look.
+#[derive(Clone, Copy)]
+enum Line<'a> {
+    /// A request's title.
+    Title,
+    /// The same on one line, cut short where it is too long, with slim room around it.
+    Tight,
+    /// Smaller, dimmer words after this icon, for what isn't urgent (the open questions, the
+    /// queued requests).
+    Quiet(&'a str),
+}
+
 /// A wrapping disclosure: a chevron and the words, the whole row one control that says whether
-/// it is open (egui's own header never wraps its title). `quiet`: smaller, dimmer words after this
-/// icon, for what isn't urgent (the open questions, the queued requests).
-fn disclosure(ui: &mut Ui, text: &str, open: bool, quiet: Option<&str>, t: &Tokens) -> egui::Response {
+/// it is open (egui's own header never wraps its title). Also returns whether its words were cut
+/// short; its name and tooltip then have them whole.
+fn disclosure(ui: &mut Ui, text: &str, open: bool, line: Line, t: &Tokens) -> (egui::Response, bool) {
     let icon = theme::icon::SM;
     let gap = theme::space::SM;
+    let quiet = if let Line::Quiet(icon) = line { Some(icon) } else { None };
     let lead = if quiet.is_some() { icon + gap } else { 0.0 };
     let wrap = (ui.available_width() - icon - gap - lead).max(0.0);
-    let (font, colour) = if quiet.is_some() { (egui::FontId::proportional(theme::SMALL), t.text_dim) } else { (theme::semibold(theme::BODY), t.text) };
-    let galley = egui::WidgetText::from(RichText::new(text).font(font)).into_galley(ui, Some(egui::TextWrapMode::Wrap), wrap, egui::TextStyle::Body);
-    let height = galley.size().y.max(icon) + theme::space::XS * 2.0;
+    let (font, colour, mode, pad) = match line {
+        Line::Title => (theme::semibold(theme::BODY), t.text, egui::TextWrapMode::Wrap, theme::space::XS),
+        Line::Tight => (theme::semibold(theme::SMALL), t.text, egui::TextWrapMode::Truncate, theme::space::XXS),
+        Line::Quiet(_) => (egui::FontId::proportional(theme::SMALL), t.text_dim, egui::TextWrapMode::Wrap, theme::space::XS),
+    };
+    let galley = egui::WidgetText::from(RichText::new(text).font(font)).into_galley(ui, Some(mode), wrap, egui::TextStyle::Body);
+    let cut = galley.elided;
+    let height = galley.size().y.max(icon) + pad * 2.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let h = widgets::hover_t(ui, &resp);
     if h > 0.0 {
         ui.painter().rect_filled(rect, t.r_sm(), theme::mix(Color32::TRANSPARENT, t.hover, h));
     }
-    let chevron = Rect::from_min_size(
-        egui::pos2(rect.left(), rect.top() + theme::space::XS + (galley.rows.first().map_or(icon, |r| r.height()) - icon) / 2.0),
-        Vec2::splat(icon),
-    );
+    let chevron =
+        Rect::from_min_size(egui::pos2(rect.left(), rect.top() + pad + (galley.rows.first().map_or(icon, |r| r.height()) - icon) / 2.0), Vec2::splat(icon));
     icons::paint(ui, chevron, if open { "chevron-down" } else { "chevron-right" }, icon, t.text_dim);
     if let Some(lead) = quiet {
         icons::paint(ui, chevron.translate(Vec2::new(icon + gap, 0.0)), lead, icon, t.text_dim);
     }
-    ui.painter().galley(egui::pos2(rect.left() + icon + gap + lead, rect.top() + theme::space::XS), galley, colour);
+    ui.painter().galley(egui::pos2(rect.left() + icon + gap + lead, rect.top() + pad), galley, colour);
     widgets::focus_ring(ui, &resp, rect);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, ui.is_enabled(), text));
     ui.ctx().accesskit_node_builder(resp.id, |n| n.set_expanded(open));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    (if cut { resp.on_hover_text(text) } else { resp }, cut)
 }
 
 /// The step the plan is on: the one it's doing, else the first not done.
@@ -1085,9 +1357,9 @@ fn current(steps: &[PlanStep], running: bool) -> Option<&PlanStep> {
 }
 
 /// The plan as one line: its steps as segments, how many are done and the words of the one it's
-/// on; the line opens the whole plan and closes it again. Returns whether its fold control (shown
-/// between builds) was pressed.
-fn plan_line(ui: &mut Ui, root: &std::path::Path, p: &Plan, t: &Tokens) -> bool {
+/// on; the line opens the whole plan, which scrolls past `most` points, and closes it again.
+/// Returns whether its fold control (shown between builds) was pressed.
+fn plan_line(ui: &mut Ui, root: &std::path::Path, p: &Plan, most: f32, t: &Tokens) -> bool {
     let open_id = key(root, "plan-open");
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let mut fold = false;
@@ -1109,7 +1381,13 @@ fn plan_line(ui: &mut Ui, root: &std::path::Path, p: &Plan, t: &Tokens) -> bool 
     state.set_open(open);
     state.show_body_unindented(ui, |ui| {
         ui.add_space(theme::space::XS);
-        crate::project::plan_steps(ui, p.steps, t, p.running);
+        egui::ScrollArea::vertical()
+            .named(tr("Plan"))
+            .id_salt("plan steps")
+            .min_scrolled_height(0.0)
+            .max_height((most - theme::space::MD).max(0.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| crate::project::plan_steps(ui, p.steps, t, p.running));
     });
     fold
 }
@@ -1869,6 +2147,114 @@ mod page_tests {
         h.run_steps(8);
         assert_eq!(shown_in_region(&h, "shop.test"), 1, "opened, the content shows in Needs you");
         assert_eq!(sent(h.state()), 0, "nothing answered");
+    }
+
+    /// Three approvals that ask more than the region has room for: title, details, action.
+    fn long_requests() -> [(&'static str, String, Option<&'static str>); 3] {
+        let content: String = (1..=80).map(|i| format!("setting_{i} = \"value {i}\"\n")).collect();
+        let write = serde_json::json!({ "file_path": "/srv/shop/settings.toml", "content": content });
+        let packages: Vec<String> = (1..=60).map(|i| format!("package-{i}@1.{i}.0")).collect();
+        let command = serde_json::json!({ "command": format!("winget install {}", packages.join(" ")) });
+        [
+            ("Write /srv/shop/settings.toml, outside the project", serde_json::to_string_pretty(&write).unwrap_or_default(), Some("edit-outside")),
+            (
+                "Keep building past this project's $5.00 spending limit",
+                "API keys have been billed $5.12 for this project's builds. Allow to raise the limit to $10.00 and carry on; don't allow to stop the build here."
+                    .into(),
+                None,
+            ),
+            ("Run a command: `winget install`", command.to_string(), Some("bash:winget")),
+        ]
+    }
+
+    /// However much an approval asks, its title, a line of what it asks and every choice are in the
+    /// region without scrolling, its Details open or not: at the usual size and in the smallest
+    /// window, at 100% and 200%, in both themes. The choices stay after Details for the keyboard,
+    /// each in view as it takes it, and nothing on the way answers.
+    #[test]
+    fn an_approvals_choices_show_however_much_it_asks() {
+        for (size, zoom) in [((1280.0, 820.0), 1.0), ((1280.0, 820.0), 2.0), ((760.0, 520.0), 1.0), ((760.0, 520.0), 2.0)] {
+            for (title, detail, action) in long_requests() {
+                for light in [false, true] {
+                    let case = format!("{title}, {size:?} at {zoom}x, light {light}");
+                    let choices: &[&str] =
+                        if action.is_some() { &["Allow once", "Always for this project", "Don't allow"] } else { &["Allow once", "Don't allow"] };
+                    let has_details = detail.contains("content");
+                    let detail = detail.clone();
+                    let mut h = page(size, zoom, Mode::Beginner, move |a| {
+                        asking(a, title, &detail, action);
+                        if light {
+                            a.settings.theme = "studio-light".into();
+                        }
+                    });
+                    let check = |h: &Harness<'static, CraftApp>, when: &str| {
+                        let window = h.ctx.content_rect();
+                        let region = h.get_by_role_and_label(Role::Group, NAME).rect();
+                        assert!(window.contains_rect(region), "{case}, {when}: the region {region:?} in {window:?}");
+                        let whole = |r: egui::Rect| region.contains_rect(r);
+                        let head = h.query_all_by(|n| n.role() == Role::DisclosureTriangle).map(|n| n.rect()).find(|r| region.intersects(*r));
+                        assert!(head.is_some_and(whole), "{case}, {when}: its title {head:?} in {region:?}");
+                        let mut tops = Vec::new();
+                        for choice in choices {
+                            let r = h.get_by_role_and_label(Role::Button, choice).rect();
+                            assert!(whole(r), "{case}, {when}: {choice} at {r:?} in {region:?}");
+                            tops.push(r.top());
+                        }
+                        // Something of what it asks shows between the two.
+                        let between = tops.into_iter().fold(f32::INFINITY, f32::min) - head.unwrap_or(region).bottom();
+                        assert!(between >= theme::leading(theme::SMALL) - 1.0, "{case}, {when}: {between} points of what it asks show");
+                    };
+                    check(&h, "as it arrives");
+                    let ctx = h.ctx.clone();
+                    crate::palette::run_app_command(h.state_mut(), &ctx, crate::palette::AppCommand::NeedsYou);
+                    h.run_steps(8);
+                    check(&h, "with the keyboard on its title");
+                    if has_details {
+                        h.key_press(egui::Key::Tab);
+                        h.run_steps(8);
+                        assert!(focused_label(&h).is_some_and(|l| l.starts_with("Details: ")), "{case}: Tab reaches Details first: {:?}", focused_label(&h));
+                        h.key_press(egui::Key::Enter);
+                        h.run_steps(20);
+                        check(&h, "with Details open");
+                    }
+                    for choice in choices {
+                        h.key_press(egui::Key::Tab);
+                        h.run_steps(4);
+                        assert_eq!(focused_label(&h).as_deref(), Some(*choice), "{case}: the choices come in order");
+                        check(&h, "with the keyboard on a choice");
+                    }
+                    assert_eq!(sent(h.state()), 0, "{case}: nothing is answered on the way");
+                }
+            }
+        }
+    }
+
+    /// A long command's end is reached by keyboard: with it on the approval's title the arrow keys
+    /// scroll what it asks, and the choices stay where they are.
+    #[test]
+    fn what_a_long_approval_asks_scrolls_by_keyboard() {
+        let [_, _, (title, detail, action)] = long_requests();
+        let mut h = page((760.0, 520.0), 2.0, Mode::Beginner, move |a| asking(a, title, &detail, action));
+        let ctx = h.ctx.clone();
+        crate::palette::run_app_command(h.state_mut(), &ctx, crate::palette::AppCommand::NeedsYou);
+        h.run_steps(8);
+        let command = |h: &Harness<'static, CraftApp>| {
+            h.query_all_by(|n| n.role() == Role::Label && n.label().or_else(|| n.value()).is_some_and(|l| l.starts_with("winget install")))
+                .map(|n| n.rect())
+                .next()
+                .unwrap_or(egui::Rect::NOTHING)
+        };
+        let (before, allow) = (command(&h), h.get_by_label("Allow once").rect());
+        h.key_press(egui::Key::ArrowDown);
+        h.run_steps(20);
+        assert!(command(&h).top() < before.top(), "Down scrolls it: {:?} after {before:?}", command(&h));
+        for _ in 0..80 {
+            h.key_press(egui::Key::PageDown);
+        }
+        h.run_steps(20);
+        assert!(command(&h).bottom() <= allow.top(), "its end is in view: {:?} over {allow:?}", command(&h));
+        assert_eq!(h.get_by_label("Allow once").rect(), allow, "the choices stay");
+        assert!(focused_label(&h).is_some_and(|l| l.starts_with("Run a command?")), "the keyboard stays on its title");
     }
 
     /// Open questions are one quiet line: under an approval, and alone. It opens in place by
