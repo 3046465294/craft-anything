@@ -917,16 +917,27 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
                             .map(|a| a.entries.into_iter().filter(|e| e.unpacked).map(|e| (e.path.clone(), e)).collect())
                             .unwrap_or_default();
                         for f in walked.files.iter().take(limits.max_entries) {
+                            if inv.inv.entries.len() >= limits.max_entries {
+                                // No entry could be listed for a companion, so none is read or hashed either:
+                                // reading past the entry limit would spend the byte budget on files the
+                                // inventory cannot show.
+                                inv.inv.truncated = true;
+                                break;
+                            }
                             let shown = format!("{name}.unpacked/{}", f.rel);
                             let parts: Vec<&str> = f.rel.split('/').collect();
                             let room = limits.max_total_bytes.saturating_sub(inv.inv.hashed_bytes);
                             match read_confined(&unpacked, &parts, room) {
                                 Ok(b) => {
+                                    let at = inv.inv.entries.len();
                                     inv.add_file(&shown, &b, 0).map_err(|_| ToolError::cancelled())?;
-                                    if let Some(record) = records.get(&f.rel) {
+                                    // Compared only when this companion was admitted and hashed; one the
+                                    // budget refused is listed unread and is not hashed again here.
+                                    let admitted = inv.inv.entries.get(at).is_some_and(|x| x.path == shown && x.sha256.is_some());
+                                    if admitted && let Some(record) = records.get(&f.rel) {
                                         // Only a SHA-256 record is compared, as for packed files; another algorithm is not called verified.
                                         let recorded_sha256 = record.integrity.as_ref().is_some_and(|i| i.algorithm.eq_ignore_ascii_case("sha256"));
-                                        inv.note_checked(&shown, companion_mismatch(record, &b), recorded_sha256);
+                                        inv.note_checked(at, &shown, companion_mismatch(record, &b), recorded_sha256);
                                     }
                                 }
                                 Err(ConfinedRefusal::TooLarge { .. }) => {
@@ -2897,6 +2908,19 @@ mod companion_tests {
         let companion = entry(&shown, "app.asar.unpacked/native/lib.node").expect("listed");
         assert_eq!(companion["kind"], "unread", "{shown}");
         assert!(shown["result"]["truncated"] == true, "{shown}");
+    }
+
+    #[test]
+    fn companions_past_the_entry_limit_are_not_read_or_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        // The companion's bytes disagree with its record; with room for one entry (the packed file),
+        // it must not be read, hashed or reported as a contradiction.
+        let asar = app(dir.path(), b"native", b"NATIVE");
+        let e = Engine::new(crate::testing::session());
+        let shown = call(&e, "core_archive_show", json!({"path": asar, "if_tampered": "continue", "max_entries": 1})).unwrap();
+        assert_eq!(shown["result"]["contradictions"], json!([]), "{shown}");
+        assert_eq!(shown["result"]["truncated"], true, "{shown}");
+        assert!(entry(&shown, "app.asar.unpacked/native/lib.node").is_none(), "{shown}");
     }
 
     #[test]

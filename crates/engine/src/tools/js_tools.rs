@@ -1,7 +1,9 @@
 //! JavaScript applications: static analysis of Electron apps (ASAR or unpacked), web bundles and
 //! Node packages into an application graph, and reconciling that graph with runtime captures.
 
-use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, abs_path, env, is_path_input, read_capped, resolve_evidence_input, unread_files_note, walk_dir};
+use super::artifact_tools::{
+    WALK_CUT_NOTE, WalkOptions, abs_path, companion_mismatch, env, is_path_input, read_capped, resolve_evidence_input, unread_files_note, walk_dir,
+};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::js_app::{AppFile, AppGraph, AppInput, AppOptions, analyze_application, in_node_modules, is_script};
 use craft_anything_analysis::js_trace::{RuntimeScript, reconcile, runtime_scripts_from};
@@ -286,6 +288,11 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                     let others = budget.bytes.saturating_sub(e.size);
                     match read_unpacked(&unpacked_root, &e.path, p.max_file_bytes.min(p.max_total_bytes.saturating_sub(others))) {
                         Ok(b) => {
+                            // Checked against the archive's record (size and SHA-256) under the same
+                            // policy as a packed file, so a tampered companion is not analysed as good.
+                            if companion_mismatch(e, &b).is_some() {
+                                integrity.push(e.path.clone());
+                            }
                             budget.bytes = others.saturating_add(b.len() as u64);
                             input.files.push(AppFile { path: e.path.clone(), bytes: b });
                         }
@@ -690,6 +697,22 @@ mod tests {
         std::fs::write(packaged.join("resources/app.asar"), fx::notes_app_asar()).unwrap();
         let c = call(&e, "js_app_map", json!({"input_path": packaged})).unwrap();
         assert_eq!(c["result"]["graph_id"], a["result"]["graph_id"]);
+    }
+
+    #[test]
+    fn an_unpacked_companion_that_disagrees_with_its_record_is_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let asar = dir.path().join("app.asar");
+        std::fs::write(&asar, fx::asar_with_unpacked(&[], &[("main.js", b"console.log('recorded');\n")])).unwrap();
+        let companions = dir.path().join("app.asar.unpacked");
+        std::fs::create_dir(&companions).unwrap();
+        // Same length, different bytes: only the recorded hash can tell.
+        std::fs::write(companions.join("main.js"), b"console.log('tampered');\n").unwrap();
+        let e = Engine::new(crate::testing::session());
+        let refused = call(&e, "js_app_map", json!({"input_path": asar})).unwrap_err();
+        assert_eq!(refused.code, craft_anything_evidence::ErrorCode::FileHashMismatch, "{refused:?}");
+        let kept = call(&e, "js_app_map", json!({"input_path": asar, "if_tampered": "continue"})).unwrap();
+        assert!(kept["limitations"].to_string().contains("integrity_mismatch"), "{kept}");
     }
 
     #[test]

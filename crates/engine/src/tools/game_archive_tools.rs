@@ -1591,19 +1591,21 @@ fn take_out(pak: &mut Pak, e: &Entry, out: &Path, cancel: &CancelToken, limits: 
     stage_entry(pak, e, limits, cancel, &real, &[name], out).map_err(|why| why.into_tool(out))
 }
 
-/// Why an entry wasn't written: the destination was refused before anything was copied, or the copy
-/// itself failed (cancellation included).
+/// Why an entry wasn't written: the destination was refused, or the copy itself failed
+/// (cancellation included). Either way it carries how many bytes were written to the staged
+/// temporary before it failed, so a folder call can charge failed copies against its cumulative
+/// write budget instead of only counting what was published.
 enum Staged {
-    Refused(Refused),
-    Failed(ToolError),
+    Refused(Refused, u64),
+    Failed(ToolError, u64),
 }
 
 impl Staged {
     fn into_tool(self, named: &Path) -> ToolError {
         match self {
-            Staged::Failed(err) => err,
-            Staged::Refused(Refused::Exists(_)) => ToolError::io(named.display(), std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
-            Staged::Refused(why) => ToolError::io(named.display(), std::io::Error::other(why.to_string())),
+            Staged::Failed(err, _) => err,
+            Staged::Refused(Refused::Exists(_), _) => ToolError::io(named.display(), std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+            Staged::Refused(why, _) => ToolError::io(named.display(), std::io::Error::other(why.to_string())),
         }
     }
 }
@@ -1613,12 +1615,14 @@ impl Staged {
 /// entry is in and synced. A copy that fails or is cancelled, and a name already taken, leave nothing new
 /// behind. Errors name the file as `named`, the way the person gave its folder. Returns the size and SHA-256.
 fn stage_entry(pak: &mut Pak, e: &Entry, limits: PakLimits, cancel: &CancelToken, root: &Path, parts: &[&str], named: &Path) -> Result<(u64, String), Staged> {
-    let zlib = readable(e).map_err(Staged::Failed)?;
+    let zlib = readable(e).map_err(|err| Staged::Failed(err, 0))?;
     let mut copied: Option<Result<(u64, String), ToolError>> = None;
+    let mut written = 0u64;
     let published = create_new_within_staged(root, parts, |file| {
         use sha2::Digest;
         let mut sink = Sink { file, hash: Default::default(), written: 0, cap: e.uncompressed_size };
         let result = copy_entry(pak, e, zlib, &mut sink, named, cancel, limits).map(|()| (sink.written, hex::encode(sink.hash.finalize())));
+        written = sink.written;
         let failed = result.as_ref().err().map(|err| err.message.clone());
         copied = Some(result);
         match failed {
@@ -1627,10 +1631,12 @@ fn stage_entry(pak: &mut Pak, e: &Entry, limits: PakLimits, cancel: &CancelToken
         }
     });
     match (copied, published) {
-        (Some(Err(err)), _) => Err(Staged::Failed(err)),
+        (Some(Err(err)), _) => Err(Staged::Failed(err, written)),
         (Some(Ok(taken)), Ok(_)) => Ok(taken),
-        (_, Err(why)) => Err(Staged::Refused(why)),
-        (None, Ok(_)) => Err(Staged::Failed(ToolError::new(ErrorCode::FileError, format!("{} wasn't copied", named.display())))),
+        // A publication refusal after a whole copy still wrote the staged bytes; one before the
+        // copy started wrote none. `written` tells the two apart.
+        (_, Err(why)) => Err(Staged::Refused(why, written)),
+        (None, Ok(_)) => Err(Staged::Failed(ToolError::new(ErrorCode::FileError, format!("{} wasn't copied", named.display())), written)),
     }
 }
 
@@ -1652,13 +1658,20 @@ struct FolderPlan<'a> {
 struct FolderRun {
     taken: usize,
     there: usize,
+    /// Bytes published under their final names.
     bytes: u64,
+    /// Bytes written in all, published or staged-and-failed: what the folder's cumulative write
+    /// budget is charged, so repeated failing copies cannot write past it.
+    charged: u64,
     /// Entries looked at, in order; the rest are left for a later call.
     looked: usize,
     refused: Vec<String>,
     reasons: BTreeMap<&'static str, usize>,
     /// The call stopped at the folder's size limit, before the next entry.
     size_limited: bool,
+    /// An entry was refused by the fixed per-entry or per-block size limit, which calling again
+    /// cannot get past, so coverage is partial even when every entry was looked at.
+    policy_limited: bool,
 }
 
 /// Take the entries `under` out of `pak` into the planned folder, one at a time, stopping at
@@ -1673,7 +1686,17 @@ fn take_folder(
     cancel: &CancelToken,
     report: &dyn Fn(Option<f32>, String),
 ) -> Result<FolderRun, ToolError> {
-    let mut run = FolderRun { taken: 0, there: 0, bytes: 0, looked: 0, refused: Vec::new(), reasons: BTreeMap::new(), size_limited: false };
+    let mut run = FolderRun {
+        taken: 0,
+        there: 0,
+        bytes: 0,
+        charged: 0,
+        looked: 0,
+        refused: Vec::new(),
+        reasons: BTreeMap::new(),
+        size_limited: false,
+        policy_limited: false,
+    };
     let entry_cap = limits.entry.min(limits.folder);
     for e in under {
         if run.taken == plan.limit {
@@ -1681,25 +1704,32 @@ fn take_folder(
         }
         cancel.check()?;
         let file = shown(e);
-        if e.uncompressed_size > entry_cap {
-            run.looked += 1;
-            refuse(&mut run.refused, &mut run.reasons, "entry_size_limit", too_large_entry(e, entry_cap).message);
-            continue;
-        }
-        if run.bytes.saturating_add(e.uncompressed_size) > limits.folder {
-            // Stopped before this entry, which stays for a later call.
-            run.size_limited = true;
-            break;
-        }
-        run.looked += 1;
+        // Entries that can never be taken out here are refused before the folder budget is
+        // tested: one of them larger than the allowance left must not stop the call and keep
+        // later entries that would fit from being reached.
         let Some(parts) = file.get(plan.prefix.len()..).and_then(plain_parts) else {
+            run.looked += 1;
             refuse(&mut run.refused, &mut run.reasons, "unsafe_name", format!("{file}: its path would leave the folder"));
             continue;
         };
         if let Err(err) = readable(e) {
+            run.looked += 1;
             refuse(&mut run.refused, &mut run.reasons, "unsupported", format!("{file}: {}", err.message));
             continue;
         }
+        if e.uncompressed_size > entry_cap {
+            run.looked += 1;
+            run.policy_limited = true;
+            refuse(&mut run.refused, &mut run.reasons, "entry_size_limit", too_large_entry(e, entry_cap).message);
+            continue;
+        }
+        if run.charged.saturating_add(e.uncompressed_size) > limits.folder {
+            // Stopped before this entry, which stays for a later call. The charge counts failed
+            // staged copies too, so the writes one call makes stay within the folder allowance.
+            run.size_limited = true;
+            break;
+        }
+        run.looked += 1;
         if run.taken.is_multiple_of(100) {
             report(Some(run.looked as f32 / under.len() as f32), format!("Taking {file} out of {}", pak.name));
         }
@@ -1708,25 +1738,61 @@ fn take_folder(
             Ok((size, _)) => {
                 run.taken += 1;
                 run.bytes += size;
+                run.charged += size;
             }
-            Err(Staged::Refused(Refused::Exists(_))) => run.there += 1,
-            Err(Staged::Refused(why)) => refuse(&mut run.refused, &mut run.reasons, why.kind(), format!("{file}: {}", why.shown_under(plan.root, plan.named))),
-            Err(Staged::Failed(err)) if err.code == ErrorCode::Cancelled => return Err(err),
-            Err(Staged::Failed(err)) if err.code == ErrorCode::OverLimit => {
-                refuse(&mut run.refused, &mut run.reasons, "size_limit", format!("{file}: {}", err.message))
+            Err(Staged::Refused(Refused::Exists(_), written)) => {
+                run.there += 1;
+                run.charged += written;
             }
-            Err(Staged::Failed(err)) => refuse(&mut run.refused, &mut run.reasons, "copy_failed", format!("{file}: {}", err.message)),
+            Err(Staged::Refused(why, written)) => {
+                run.charged += written;
+                refuse(&mut run.refused, &mut run.reasons, why.kind(), format!("{file}: {}", why.shown_under(plan.root, plan.named)));
+            }
+            Err(Staged::Failed(err, _)) if err.code == ErrorCode::Cancelled => return Err(err),
+            Err(Staged::Failed(err, written)) if err.code == ErrorCode::OverLimit => {
+                run.charged += written;
+                run.policy_limited = true;
+                refuse(&mut run.refused, &mut run.reasons, "size_limit", format!("{file}: {}", err.message));
+            }
+            Err(Staged::Failed(err, written)) => {
+                run.charged += written;
+                refuse(&mut run.refused, &mut run.reasons, "copy_failed", format!("{file}: {}", err.message));
+            }
         }
     }
     Ok(run)
 }
 
-/// The limitation a folder call carries when it stopped at the folder's size limit.
-fn folder_limitations(size_limited: bool) -> Vec<Limitation> {
-    if !size_limited {
-        return Vec::new();
+/// The limitations a folder call carries for the size limits it hit: the cumulative folder
+/// allowance, which a later call can carry on from, and the fixed per-entry or per-block cap,
+/// which it cannot.
+fn folder_limitations(size_limited: bool, policy_limited: bool) -> Vec<Limitation> {
+    let mut limitations = Vec::new();
+    if size_limited {
+        limitations.push(Limitation::new("size_limit", "This call stopped at the folder's size limit; call again with the same folder to take out more."));
     }
-    vec![Limitation::new("size_limit", "This call stopped at the folder's size limit; call again with the same folder to take out more.")]
+    if policy_limited {
+        limitations.push(Limitation::new(
+            "size_limit",
+            "Some entries were refused by the fixed per-entry or per-block size limit; calling again will not take those entries out.",
+        ));
+    }
+    limitations
+}
+
+/// A folder call's coverage: partial when entries are left for a later call, and also when the
+/// fixed entry or block cap refused some of what was looked at, even if nothing is left.
+fn folder_coverage(looked: usize, total: usize, policy_limited: bool) -> Coverage {
+    if policy_limited {
+        Coverage {
+            status: craft_anything_evidence::CoverageStatus::Partial,
+            examined: Some(looked as u64),
+            total: Some(total as u64),
+            next_offset: (looked < total).then_some(looked as u64),
+        }
+    } else {
+        Coverage::page(looked as u64, total as u64, 0)
+    }
 }
 
 /// Every file under a pak folder into `output`, keeping the layout; files already there are skipped.
@@ -1751,7 +1817,7 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
     let limit = p.limit.clamp(1, MAX_FOLDER_FILES);
     let cancel = ctx.cancel.clone();
     let plan = FolderPlan { prefix: &prefix, root: &root, named: &named, limit };
-    let FolderRun { taken, there, bytes, looked, refused, reasons, size_limited } =
+    let FolderRun { taken, there, bytes, charged: _, looked, refused, reasons, size_limited, policy_limited } =
         take_folder(&mut pak, &under, &plan, PAK_LIMITS, &cancel, &|fraction, note| ctx.report(fraction, note))?;
     let left = under.len() - looked;
     let more = if left > 0 { format!(" {left} more are left: call again with the same folder to carry on.") } else { String::new() };
@@ -1764,14 +1830,14 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
     let result = json!({
         "folder": prefix, "output": named.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes,
         "already_there": there, "refused": refused.len(), "refused_by_reason": reasons, "refused_examples": refused.iter().take(20).collect::<Vec<_>>(), "left": left,
-        "size_limited": size_limited,
+        "size_limited": size_limited, "policy_limited": policy_limited,
     });
     let b = builder(ctx, "game_pak_extract", Subject { kind: "archive".into(), sha256: None, name: Some(pak.name.clone()) }, params_json(&p))
         .result(result)
         .summary(summary)
         .confidence(Confidence::Observed)
-        .limitations(folder_limitations(size_limited))
-        .coverage(Coverage::page(looked as u64, under.len() as u64, 0))
+        .limitations(folder_limitations(size_limited, policy_limited))
+        .coverage(folder_coverage(looked, under.len(), policy_limited))
         .location(Location::new("path", named.display().to_string()));
     Ok(ToolOutput::evidence(b.build()?))
 }
@@ -2763,7 +2829,7 @@ mod limit_tests {
         assert_eq!((run.taken, run.looked), (1, 1), "one file fits; the next one is left for a later call");
         assert!(run.bytes <= limits.folder);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "only the taken file is on disk");
-        assert!(!folder_limitations(run.size_limited).is_empty());
+        assert!(!folder_limitations(run.size_limited, run.policy_limited).is_empty());
     }
 
     #[test]
@@ -2801,6 +2867,84 @@ mod limit_tests {
         let refused = take_out(&mut pak, &zlib, &out, &CancelToken::default(), PAK_LIMITS);
         assert!(refused.is_err(), "{refused:?}");
         assert!(!out.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_single_file_keeps_a_linux_name_with_a_colon() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a:b.bin");
+        let e = entry(&pak, "Game/Content/Maps/Level.uexp");
+        take_out(&mut pak, &e, &out, &CancelToken::default(), PAK_LIMITS).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"more");
+    }
+
+    #[test]
+    fn unsupported_and_unsafe_entries_do_not_stop_a_folder_call_at_its_budget() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let uexp = entry(&pak, "Game/Content/Maps/Level.uexp");
+        let umap = entry(&pak, "Game/Content/Maps/Level.umap");
+        // Both refused entries declare far more than the allowance left after the first file;
+        // the supported entry after them still fits exactly and must be reached.
+        let mut unsupported = umap.clone();
+        unsupported.path = "Game/Content/Maps/Big.oodle".into();
+        unsupported.compression = "Oodle".into();
+        unsupported.uncompressed_size = 1_000;
+        let mut unsafe_name = umap.clone();
+        unsafe_name.path = "Game/Content/Maps/../escape.bin".into();
+        unsafe_name.uncompressed_size = 1_000;
+        let under = vec![uexp, unsupported, unsafe_name, umap];
+        let dir = tempfile::tempdir().unwrap();
+        let root = craft_anything_platform::fs::real_folder(&dir.path().join("out")).unwrap();
+        let plan = FolderPlan { prefix: "Game/Content/Maps/", root: &root, named: &root, limit: 500 };
+        let limits = PakLimits { folder: 15, ..PAK_LIMITS };
+        let run = take_folder(&mut pak, &under, &plan, limits, &CancelToken::default(), &|_, _| {}).unwrap();
+        assert_eq!((run.taken, run.looked), (2, 4));
+        assert!(!run.size_limited, "the refused entries did not stop the call");
+        assert_eq!((run.reasons.get("unsupported"), run.reasons.get("unsafe_name")), (Some(&1), Some(&1)), "{:?}", run.reasons);
+    }
+
+    #[test]
+    fn a_failed_staged_copy_is_charged_against_the_folder_budget() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        // Declares 10 bytes, stores 4: the copy writes those 4, then fails the size check.
+        let mut short = entry(&pak, "Game/Content/Maps/Level.uexp");
+        short.uncompressed_size = 10;
+        let umap = entry(&pak, "Game/Content/Maps/Level.umap");
+        let under = vec![short, umap];
+        let dir = tempfile::tempdir().unwrap();
+        let root = craft_anything_platform::fs::real_folder(&dir.path().join("out")).unwrap();
+        let plan = FolderPlan { prefix: "Game/Content/Maps/", root: &root, named: &root, limit: 500 };
+        // 4 charged for the failure leaves 10 of 14, so the 11-byte entry stays for a later call.
+        let limits = PakLimits { folder: 14, ..PAK_LIMITS };
+        let run = take_folder(&mut pak, &under, &plan, limits, &CancelToken::default(), &|_, _| {}).unwrap();
+        assert_eq!((run.taken, run.bytes, run.charged, run.looked), (0, 0, 4, 1));
+        assert!(run.size_limited, "the failed copy consumed part of the allowance");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing was published");
+    }
+
+    #[test]
+    fn entry_and_block_limit_refusals_report_partial_coverage() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let umap = entry(&pak, "Game/Content/Maps/Level.umap");
+        let dir = tempfile::tempdir().unwrap();
+        let root = craft_anything_platform::fs::real_folder(&dir.path().join("out")).unwrap();
+        let plan = FolderPlan { prefix: "Game/Content/Maps/", root: &root, named: &root, limit: 500 };
+        for limits in [PakLimits { entry: 5, ..PAK_LIMITS }, PakLimits { block: 4, ..PAK_LIMITS }] {
+            let run = take_folder(&mut pak, std::slice::from_ref(&umap), &plan, limits, &CancelToken::default(), &|_, _| {}).unwrap();
+            assert_eq!((run.taken, run.looked), (0, 1), "{limits:?}");
+            assert!(run.policy_limited && !run.size_limited, "{limits:?}");
+            let coverage = folder_coverage(run.looked, 1, run.policy_limited);
+            assert_eq!(coverage.status, craft_anything_evidence::CoverageStatus::Partial, "{limits:?}");
+            assert_eq!((coverage.examined, coverage.total, coverage.next_offset), (Some(1), Some(1), None));
+            let limitations = folder_limitations(run.size_limited, run.policy_limited);
+            assert!(limitations.iter().any(|l| l.message.contains("calling again will not")), "{limitations:?}");
+        }
     }
 
     #[test]

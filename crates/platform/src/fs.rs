@@ -485,7 +485,15 @@ fn resolve_new_within(root: &Path, parts: &[&str]) -> Result<PathBuf, Refused> {
     for part in parts {
         let mut components = Path::new(part).components();
         let plain = matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
-        if !plain || part.contains(['/', '\\', ':', '\0']) {
+        // Only what this platform treats as a separator (or, on Windows, a drive or stream mark)
+        // makes a name unsafe here: on Unix `a:b.bin` and `a\\b` are ordinary single names a
+        // caller may choose, and refusing them would lose a name the platform allows. Names an
+        // archive controls are held to the stricter cross-platform rule by their callers.
+        #[cfg(windows)]
+        let unsafe_chars = part.contains(['/', '\\', ':', '\0']);
+        #[cfg(not(windows))]
+        let unsafe_chars = part.contains(['/', '\0']);
+        if !plain || unsafe_chars {
             return Err(Refused::UnsafeName((*part).to_string()));
         }
     }
@@ -531,9 +539,10 @@ fn resolve_new_within(root: &Path, parts: &[&str]) -> Result<PathBuf, Refused> {
 /// If `write`, the sync or the publish fails, the temporary is removed and the final name is never
 /// created: no partial file is left. Returns the path written.
 ///
-/// A file system without hard links (FAT, some network shares) publishes by a rename after the name is
-/// checked free. A file another program creates in that gap is then replaced. That is the one residual
-/// where no-overwrite is a check, not a kernel guarantee. Folders made for the file stay if the write fails.
+/// A file system without hard links (FAT, some network shares) publishes by an atomic no-replace
+/// rename where the platform has one (Linux `renameat2` with `RENAME_NOREPLACE`); where it has
+/// none, or the file system refuses that too, publication is refused rather than risk replacing a
+/// file another program created meanwhile. Folders made for the file stay if the write fails.
 pub fn create_new_within_staged(root: &Path, parts: &[&str], write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<PathBuf, Refused> {
     let path = resolve_new_within(root, parts)?;
     let folder = path.parent().unwrap_or(root).to_path_buf();
@@ -553,16 +562,35 @@ pub fn create_new_within_staged(root: &Path, parts: &[&str], write: impl FnOnce(
     published.map(|()| path)
 }
 
-/// Give the synced temporary `tmp` the final name `path`, which must not exist.
+/// Give the synced temporary `tmp` the final name `path`, which must not exist. Both routes are
+/// atomic and non-overwriting: a hard link, or a no-replace rename. There is no check-then-rename
+/// fallback, so a destination another program creates at any point is preserved and refused.
 fn publish_new(tmp: &Path, path: &Path) -> Result<(), Refused> {
     match std::fs::hard_link(tmp, path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(in_the_way(path.to_path_buf(), std::fs::symlink_metadata(path))),
-        Err(_) => match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(tmp, path).map_err(|e| Refused::Io(path.to_path_buf(), e)),
-            seen => Err(in_the_way(path.to_path_buf(), seen)),
+        Err(link_error) => match rename_noreplace(tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(in_the_way(path.to_path_buf(), std::fs::symlink_metadata(path))),
+            // Neither atomic route is available here: refuse, naming the hard-link failure, and
+            // leave any destination as it is.
+            Err(_) => Err(Refused::Io(path.to_path_buf(), link_error)),
         },
     }
+}
+
+/// Rename `tmp` to `path` only if `path` does not exist, atomically. Linux has this as
+/// `renameat2` with `RENAME_NOREPLACE`; other platforms have no safe equivalent here, so they
+/// refuse and the caller reports the publication as failed instead of overwriting.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_noreplace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
+    renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RenameFlags::RENAME_NOREPLACE).map_err(std::io::Error::from)
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn rename_noreplace(_tmp: &Path, _path: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(test)]
@@ -579,9 +607,13 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"hi");
         assert!(matches!(create_new_within(&root, &["a", "b", "c.txt"]), Err(Refused::Exists(_))));
         assert!(matches!(create_new_within(&root, &["a", "b", "c.txt", "d"]), Err(Refused::NotAFolder(_))));
-        for bad in [&[".."][..], &["a", "..", "x"], &["a/b"], &[""], &[], &["a", "b\\c"]] {
+        for bad in [&[".."][..], &["a", "..", "x"], &["a/b"], &[""], &[]] {
             assert!(matches!(create_new_within(&root, bad), Err(Refused::UnsafeName(_))), "{bad:?}");
         }
+        #[cfg(windows)]
+        assert!(matches!(create_new_within(&root, &["a", "b\\c"]), Err(Refused::UnsafeName(_))));
+        #[cfg(windows)]
+        assert!(matches!(create_new_within(&root, &["a:b.bin"]), Err(Refused::UnsafeName(_))));
     }
 
     #[test]
@@ -701,6 +733,36 @@ mod tests {
         assert!(matches!(refused, Err(Refused::UnsafeName(_))), "{refused:?}");
         assert!(!called);
         assert!(entries(dir.path()).iter().all(|n| n == "out"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_write_keeps_a_name_with_a_colon_or_backslash_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        for name in ["a:b.bin", "a\\b.bin"] {
+            let path = create_new_within_staged(&root, &[name], |f| f.write_all(b"kept")).unwrap();
+            assert_eq!(path, root.join(name));
+            assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_no_replace_rename_preserves_a_destination_created_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("staged");
+        let path = dir.path().join("final.bin");
+        std::fs::write(&tmp, b"staged").unwrap();
+        std::fs::write(&path, b"theirs").unwrap();
+        let refused = rename_noreplace(&tmp, &path).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs", "the existing destination is preserved");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"staged");
+        std::fs::remove_file(&path).unwrap();
+        rename_noreplace(&tmp, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"staged");
+        assert!(!tmp.exists());
     }
 
     #[test]

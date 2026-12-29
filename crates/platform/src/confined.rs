@@ -133,6 +133,9 @@ fn check_parts(root: &Path, parts: &[&str]) -> Result<Metadata, ConfinedRefusal>
 /// Open the file at `root` + `parts` with every part checked. On Unix the folders are opened one
 /// at a time relative to the folder above with `O_NOFOLLOW`, and the file the same way, so a part
 /// swapped for a link after the check is refused by the kernel and nothing outside `root` is opened.
+/// The folder handles are search-only where the platform has them (`O_PATH` on Linux, `O_SEARCH`
+/// on macOS and the BSDs), so traversing to a known file needs execute permission on the folders,
+/// not read permission to list them, as a direct open of the known path would.
 /// On Windows the parts are checked by their attributes and the file is opened as a reparse point
 /// itself (`FILE_FLAG_OPEN_REPARSE_POINT`), so a junction raced in is refused rather than followed;
 /// std has no safe `openat`, so a folder swapped between that check and the open is caught only by
@@ -155,13 +158,51 @@ fn open_checked(root: &Path, parts: &[&str], pre: &Metadata) -> Result<(File, Me
         Errno::ENOTDIR => ConfinedRefusal::NotRegular(at),
         other => ConfinedRefusal::Io(at, std::io::Error::from(other)),
     };
-    let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    // Search-only folder handles where supported; a plain read handle elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let access = OFlag::O_PATH;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    let access = OFlag::O_SEARCH;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    )))]
+    let access = OFlag::O_RDONLY;
+    let dir_flags = access | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    // An `O_PATH` open of a link succeeds and names the link itself, where the other handles fail
+    // with `ELOOP`, so each folder handle is checked to be a folder and not a link before use.
+    let folder_handle = |fd: std::os::fd::OwnedFd, at: &Path| -> Result<File, ConfinedRefusal> {
+        let dir = File::from(fd);
+        let metadata = dir.metadata().map_err(|e| ConfinedRefusal::Io(at.to_path_buf(), e))?;
+        if metadata.file_type().is_symlink() {
+            return Err(ConfinedRefusal::Link(at.to_path_buf()));
+        }
+        if !metadata.is_dir() {
+            return Err(ConfinedRefusal::NotRegular(at.to_path_buf()));
+        }
+        Ok(dir)
+    };
     let mut at = root.to_path_buf();
-    let mut dir = open(root, dir_flags, Mode::empty()).map_err(|e| refused(at.clone(), e))?;
+    let mut dir = folder_handle(open(root, dir_flags, Mode::empty()).map_err(|e| refused(at.clone(), e))?, &at)?;
     for folder in folders {
         at.push(folder);
         let next = openat(&dir, *folder, dir_flags, Mode::empty()).map_err(|e| refused(at.clone(), e))?;
-        dir = next;
+        dir = folder_handle(next, &at)?;
     }
     at.push(file);
     let file_flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
@@ -237,6 +278,26 @@ mod tests {
         for bad in [&["..", "x"][..], &["a", "..", "x"], &["a/b"], &["c:d"], &[""], &[]] {
             assert!(matches!(read_confined(dir.path(), bad, 8), Err(ConfinedRefusal::UnsafeName(_))), "{bad:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_known_file_is_read_through_folders_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app.asar.unpacked");
+        let native = root.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(native.join("lib.node"), b"native").unwrap();
+        // Execute-only folders: the known path can be traversed, the folders cannot be listed.
+        for folder in [&root, &native] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o111)).unwrap();
+        }
+        let read = read_confined(&root, &["native", "lib.node"], 64);
+        for folder in [&root, &native] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(read.unwrap(), b"native");
     }
 
     #[cfg(unix)]

@@ -260,12 +260,13 @@ impl<'c> Inventorier<'c> {
         }
     }
 
-    /// Record how a file just added at `path` compares with what its archive records: a problem is a
-    /// contradiction and marks it `mismatch`; a file whose record holds a SHA-256 that matched is
-    /// `verified` (`recorded_sha256`). Only a file that was hashed gets a mark, so a file the budget
-    /// refused is not called verified.
-    pub fn note_checked(&mut self, path: &str, problem: Option<String>, recorded_sha256: bool) {
-        let Some(x) = self.inv.entries.iter_mut().rev().find(|x| x.path == path && x.sha256.is_some()) else { return };
+    /// Record how the file added at entry index `at` (the count before it was added) compares with
+    /// what its archive records: a problem is a contradiction and marks it `mismatch`; a file whose
+    /// record holds a SHA-256 that matched is `verified` (`recorded_sha256`). Only that entry is
+    /// marked, and only when it was hashed: a file the budget refused adds no entry there (or an
+    /// unread one), so an earlier entry that happens to show the same path is never marked instead.
+    pub fn note_checked(&mut self, at: usize, path: &str, problem: Option<String>, recorded_sha256: bool) {
+        let Some(x) = self.inv.entries.get_mut(at).filter(|x| x.path == path && x.sha256.is_some()) else { return };
         if problem.is_some() {
             x.integrity = Some("mismatch".into());
         } else if recorded_sha256 {
@@ -656,7 +657,7 @@ mod budget_tests {
         let never = || false;
         let mut inv = Inventorier::new("app.asar", "asar", InvLimits::default(), &never);
         inv.add_file("app.asar.unpacked/lib.node", b"written", 0).unwrap();
-        inv.note_checked("app.asar.unpacked/lib.node", Some("ASAR integrity hash does not match".into()), true);
+        inv.note_checked(0, "app.asar.unpacked/lib.node", Some("ASAR integrity hash does not match".into()), true);
         let out = inv.finish();
         let entry = out.entries.iter().find(|e| e.path == "app.asar.unpacked/lib.node").expect("listed");
         assert_eq!(entry.integrity.as_deref(), Some("mismatch"));
@@ -668,10 +669,26 @@ mod budget_tests {
         let never = || false;
         let mut inv = Inventorier::new("app.asar", "asar", InvLimits::default(), &never);
         inv.add_file("app.asar.unpacked/lib.node", b"written", 0).unwrap();
-        inv.note_checked("app.asar.unpacked/lib.node", None, false);
+        inv.note_checked(0, "app.asar.unpacked/lib.node", None, false);
         let out = inv.finish();
         let entry = out.entries.iter().find(|e| e.path == "app.asar.unpacked/lib.node").expect("listed");
         assert_eq!(entry.integrity, None);
+        assert!(out.contradictions.is_empty());
+    }
+
+    #[test]
+    fn a_companion_the_entry_limit_refused_does_not_mark_an_earlier_entry_with_its_path() {
+        let never = || false;
+        let limits = InvLimits { max_entries: 1, ..InvLimits::default() };
+        let mut inv = Inventorier::new("app.asar", "asar", limits, &never);
+        // A packed member that shows under the same path the companion would.
+        inv.add_file("app.asar.unpacked/lib.node", b"packed", 0).unwrap();
+        let at = inv.inv.entries.len();
+        inv.add_file("app.asar.unpacked/lib.node", b"tampered", 0).unwrap();
+        inv.note_checked(at, "app.asar.unpacked/lib.node", Some("ASAR integrity hash does not match".into()), true);
+        let out = inv.finish();
+        assert_eq!(out.entries.len(), 1);
+        assert_eq!(out.entries[0].integrity, None, "the packed member is not the companion that was checked");
         assert!(out.contradictions.is_empty());
     }
 }
