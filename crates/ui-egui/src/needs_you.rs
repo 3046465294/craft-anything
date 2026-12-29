@@ -1103,7 +1103,7 @@ fn unknowns(ui: &mut Ui, root: &std::path::Path, questions: &[String], focus: bo
     let open_id = key(root, "unknowns-open");
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let words = if questions.len() == 1 { tr("1 open question") } else { trf("{n} open questions", &[("n", &questions.len().to_string())]) };
-    let (head, _) = disclosure(ui, &words, open, Line::Quiet(Meaning::Question.icon()), t);
+    let (head, _) = disclosure(ui, &words, open, Line::Quiet(Some(Meaning::Question.icon())), t);
     if focus {
         head.request_focus();
         head.scroll_to_me(None);
@@ -1125,17 +1125,47 @@ fn unknowns(ui: &mut Ui, root: &std::path::Path, questions: &[String], focus: bo
     out
 }
 
-/// The open questions themselves, each with "Answer" and "You decide". `cuts`: where each row
-/// ends, so the region can end on a whole row.
+/// The open questions themselves, each with "Answer" and "You decide": their numbers in a column of
+/// their own, right-aligned, and everything else on one edge beside it, the edge of the words of
+/// the line above. `cuts`: where each row ends, so the region can end on a whole row.
 fn unknown_list(ui: &mut Ui, root: &std::path::Path, questions: &[String], cuts: &mut Vec<f32>, t: &Tokens) -> Option<String> {
+    ui.add_space(theme::space::XS);
+    let widest = (1..=questions.len()).map(|n| number(ui, n, t).size().x).fold(0.0, f32::max);
+    let gap = theme::space::SM;
+    let mut column = ui.available_rect_before_wrap();
+    column.min.x += (widest + gap).max(QUIET_LEAD);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+        ui.spacing_mut().item_spacing.y = theme::space::XS;
+        numbered_questions(ui, root, questions, column.left() - gap, cuts, t)
+    })
+    .inner
+}
+
+/// An open question's number, on the same line height as its words.
+fn number(ui: &Ui, n: usize, t: &Tokens) -> std::sync::Arc<egui::Galley> {
+    let words = RichText::new(format!("{n}.")).line_height(Some(theme::leading(theme::BODY))).color(t.text_dim);
+    egui::WidgetText::from(words).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+}
+
+/// [`unknown_list`]'s rows, in `ui`'s column; their numbers end at `numbers_right`, left of it.
+fn numbered_questions(ui: &mut Ui, root: &std::path::Path, questions: &[String], numbers_right: f32, cuts: &mut Vec<f32>, t: &Tokens) -> Option<String> {
     const SHOWN: usize = 5;
     let mut out = None;
-    ui.add_space(theme::space::XS);
-    let mut row = |ui: &mut Ui, i: usize, q: &String| {
+    let mut row = |ui: &mut Ui, i: usize, q: &String, cuts: &mut Vec<f32>| {
+        // More room over a question than between it and its buttons, so they read as its own.
+        if i > 0 {
+            ui.add_space(theme::space::MD);
+        }
         ui.push_id(("open question", i), |ui| {
-            ui.horizontal_top(|ui| {
-                icons::show(ui, Meaning::Question.icon(), theme::icon::SM, t.text_dim);
-                ui.add(egui::Label::new(RichText::new(q).line_height(Some(theme::leading(theme::BODY))).color(t.text)).wrap());
+            let words = ui.add(egui::Label::new(RichText::new(q).line_height(Some(theme::leading(theme::BODY))).color(t.text)).wrap());
+            let number = number(ui, i + 1, t);
+            ui.painter().galley(egui::pos2(numbers_right - number.size().x, words.rect.top()), number, t.text_dim);
+            // The number is only painted, so it is said with the question. Screen readers name plain
+            // text by its value.
+            let name = trf("Question {i} of {n}: {q}", &[("i", &(i + 1).to_string()), ("n", &questions.len().to_string()), ("q", q)]);
+            ui.ctx().accesskit_node_builder(words.id, |n| {
+                n.set_label(name.clone());
+                n.set_value(name);
             });
             ui.horizontal_wrapped(|ui| {
                 // Named by the question too, so each one's buttons can be told apart.
@@ -1157,36 +1187,34 @@ fn unknown_list(ui: &mut Ui, root: &std::path::Path, questions: &[String], cuts:
                     out = Some(trf("About the open question “{q}”: decide it yourself, and tell me what you chose.", &[("q", q)]));
                 }
             });
-            ui.add_space(theme::space::XS);
         });
         cuts.push(ui.min_rect().bottom());
     };
     let (first, rest) = questions.split_at(questions.len().min(SHOWN));
     for (i, q) in first.iter().enumerate() {
-        row(ui, i, q);
+        row(ui, i, q, cuts);
     }
+    ui.add_space(theme::space::SM);
     if !rest.is_empty() {
         // The rest unfold in place (#3104), each project's on its own. A disclosure, so screen
-        // readers hear whether it is open; its words say what a click does next. Kept here rather
-        // than read from egui's header, so the words can follow it.
+        // readers hear whether it is open; its words say what a click does next.
         let id = key(root, "open-questions");
         let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let label = if open { tr("Show fewer") } else { trf("Show {n} more", &[("n", &rest.len().to_string())]) };
-        let header = egui::CollapsingHeader::new(RichText::new(label).size(theme::SMALL).color(t.text_dim))
-            .id_salt(id)
-            .open(Some(open))
-            .icon(widgets::disclosure_icon)
-            .show_unindented(ui, |ui| {
-                for (i, q) in rest.iter().enumerate() {
-                    row(ui, SHOWN + i, q);
-                }
-            });
-        // egui's header shows no keyboard focus of its own.
-        widgets::focus_ring(ui, &header.header_response, header.header_response.rect);
-        if header.header_response.clicked() {
+        let (head, _) = disclosure(ui, &label, open, Line::Quiet(None), t);
+        cuts.push(head.rect.bottom());
+        if head.clicked() {
             ui.data_mut(|d| d.insert_temp(id, !open));
             ui.ctx().request_repaint();
         }
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id.with("fold"), open);
+        state.set_open(open);
+        state.show_body_unindented(ui, |ui| {
+            for (i, q) in rest.iter().enumerate() {
+                row(ui, SHOWN + i, q, cuts);
+            }
+            ui.add_space(theme::space::SM);
+        });
     }
     ui.add(
         egui::Label::new(
@@ -1216,7 +1244,7 @@ fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool,
     } else {
         trf("Queued ({n}), suggested by an AI: {suggested}", &[("n", &n), ("suggested", &suggested.to_string())])
     };
-    let (head, _) = disclosure(ui, &words, open, Line::Quiet(Meaning::Queue.icon()), t);
+    let (head, _) = disclosure(ui, &words, open, Line::Quiet(Some(Meaning::Queue.icon())), t);
     if focus {
         head.request_focus();
         head.scroll_to_me(None);
@@ -1372,10 +1400,13 @@ enum Line<'a> {
     Title,
     /// The same on one line, cut short where it is too long, with slim room around it.
     Tight,
-    /// Smaller, dimmer words after this icon, for what isn't urgent (the open questions, the
-    /// queued requests).
-    Quiet(&'a str),
+    /// Smaller, dimmer words after this icon, if any, for what isn't urgent (the open questions,
+    /// the queued requests).
+    Quiet(Option<&'a str>),
 }
+
+/// Where a quiet [`disclosure`]'s words start, past its chevron and its icon.
+const QUIET_LEAD: f32 = (theme::icon::SM + theme::space::SM) * 2.0;
 
 /// A wrapping disclosure: a chevron and the words, the whole row one control that says whether
 /// it is open (egui's own header never wraps its title). Also returns whether its words were cut
@@ -1383,7 +1414,7 @@ enum Line<'a> {
 fn disclosure(ui: &mut Ui, text: &str, open: bool, line: Line, t: &Tokens) -> (egui::Response, bool) {
     let icon = theme::icon::SM;
     let gap = theme::space::SM;
-    let quiet = if let Line::Quiet(icon) = line { Some(icon) } else { None };
+    let quiet = if let Line::Quiet(icon) = line { icon } else { None };
     let lead = if quiet.is_some() { icon + gap } else { 0.0 };
     let wrap = (ui.available_width() - icon - gap - lead).max(0.0);
     let (font, colour, mode, pad) = match line {
@@ -2399,8 +2430,10 @@ mod page_tests {
         let mut h = page((1280.0, 820.0), 1.0, Mode::Beginner, |_| {});
         let line = h.get_by_role_and_label(Role::DisclosureTriangle, "1 open question");
         assert_eq!(line.accesskit_node().data().is_expanded(), Some(false));
-        assert!(h.query_by_label(OPEN).is_none(), "folded: the question isn't shown");
+        let question = format!("Question 1 of 1: {OPEN}");
+        assert!(h.query_by_label(&question).is_none(), "folded: the question isn't shown");
         open_the_open_questions(&mut h);
+        h.get_by_label(&question);
         assert_eq!(h.get_by_role_and_label(Role::DisclosureTriangle, "1 open question").accesskit_node().data().is_expanded(), Some(true));
         h.get_by_role_and_label(Role::Button, &format!("Answer: {OPEN}"));
         // Alone, with a plan.
@@ -2413,6 +2446,67 @@ mod page_tests {
         assert!(region.height() < line.height() * 1.5, "one slim line: {region:?} for a line {line:?}");
         assert!(h.query_by(|n| n.role() == Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Plan:"))).is_none(), "no plan line");
         h.get_by_label("Match the spacing on phones");
+    }
+
+    /// The open questions have two edges: their numbers end on one, two digits included, and the
+    /// questions, their buttons, "Show fewer" and the note under them start on the other, wrapped
+    /// lines too. A question's buttons are nearer to it than to the next question. At a usual
+    /// size, in the smallest window, and there at 200%.
+    #[test]
+    fn open_questions_are_numbered_in_their_own_column() {
+        for (size, zoom) in [((1280.0, 820.0), 1.0), ((760.0, 520.0), 1.0), ((760.0, 520.0), 2.0)] {
+            let case = format!("{size:?} at {zoom}x");
+            let mut h = page(size, zoom, Mode::Beginner, |a| {
+                answer_all(a);
+                let long = "Should the wording of the sign-in page be kept as it is, or written again? ".repeat(3);
+                a.facts.open_questions = (1..=11).map(|i| format!("{}Topic {i}?", if i == 10 { long.as_str() } else { "" })).collect();
+            });
+            open_the_open_questions(&mut h);
+            h.get_by_label("Show 6 more").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(10);
+            let starting = |h: &Harness<'static, CraftApp>, start: &str| h.get_by(|n| n.label().is_some_and(|l| l.starts_with(start))).rect();
+            let edge = starting(&h, "Question 1 of 11: ").left();
+            let mut ends = Vec::new();
+            for i in 1..=11 {
+                let start = format!("Question {i} of 11: ");
+                h.get_by(|n| n.label().is_some_and(|l| l.starts_with(&start))).scroll_to_me();
+                h.run_steps(4);
+                let question = starting(&h, &start);
+                assert!((question.left() - edge).abs() < 0.5, "question {i} starts at {}, not {edge}, {case}", question.left());
+                // What is painted: its number, whole, beside its first line.
+                let number = format!("{i}.");
+                let painted: Vec<egui::Rect> = h
+                    .output()
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == number => {
+                            let r = egui::Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(s.clip_rect.left() <= r.left(), "number {i} {r:?} is cut by {:?}, {case}", s.clip_rect);
+                            Some(r)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let [number] = painted[..] else { panic!("number {i} is painted {} times, {case}", painted.len()) };
+                assert!((number.top() - question.top()).abs() < 1.0 && number.right() < edge, "number {number:?} beside {question:?}, {case}");
+                ends.push(number.right());
+                let button = h
+                    .get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Answer: ") && l.ends_with(&format!("Topic {i}?"))))
+                    .rect();
+                assert!((button.left() - edge).abs() < 0.5, "Answer {i} starts at {}, not {edge}, {case}", button.left());
+                if i < 11 && i != 5 {
+                    let next = starting(&h, &format!("Question {} of 11: ", i + 1));
+                    assert!(button.top() - question.bottom() < next.top() - button.bottom(), "question {i}'s buttons are nearest to it, {case}");
+                }
+            }
+            assert!(ends.iter().all(|x| (x - ends[0]).abs() < 0.5), "the numbers end on one line: {ends:?}, {case}");
+            for line in ["Show fewer", "Answer and You decide write into your message; nothing is sent until you send it."] {
+                assert!((h.get_by_label(line).rect().left() - edge).abs() < 0.5, "{line} starts on the questions' edge, {case}");
+            }
+        }
     }
 
     /// The region is as tall as what it holds: its last control ends at its frame, and it starts one

@@ -1997,6 +1997,12 @@ for its bar), and a tool's name that couldn't wrap, drew the console's dividing 
 beside it. Inside a scroll area use its own `available_width`, let long names wrap, and give a
 strip that takes all the width a limit when a button follows it.
 
+**A frame that never shrinks in a right-to-left row.** In egui a left-to-right or top-down layout
+nested in a right-to-left one starts at the left edge of the room it is given, so a frame around it
+stretches over all of it however short the text is: "Try again" had a bubble as wide as a long
+message. Lay the text out first (`WidgetText::into_galley`) and add that, and test that a short
+one is narrower than a long one.
+
 **A switch's track in a hover colour.** The Clean room switch's track used the pressed-button
 colour, which is made to be close to its surface: 2:1 on the dark bar and about 1:1 on the light
 one. A control's shape uses a token that is checked at 3:1 (`field_border`, `accent`), and the test

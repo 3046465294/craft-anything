@@ -474,8 +474,9 @@ pub(crate) fn copy_button(ui: &mut Ui, over: egui::Rect, at: egui::Pos2, text: &
     }
 }
 
-/// The person's message on the right, with its copy button beside it. Labels in a right-to-left
-/// row don't wrap by themselves, so a long prompt would run off the side: wrap it inside the bubble.
+/// The person's message on the right, as wide as its text up to a limit, with its copy button
+/// beside it. Labels in a right-to-left row don't wrap by themselves, so a long prompt would run
+/// off the side: wrap it inside the bubble.
 pub(crate) fn user_bubble(ui: &mut Ui, text: &str, dense: bool) {
     user_bubble_beside(ui, text, dense, 0.0);
 }
@@ -486,11 +487,13 @@ pub(crate) fn user_bubble_beside(ui: &mut Ui, text: &str, dense: bool, beside: f
     let t = Tokens::get(ui.ctx());
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         let shown = bubble(&t, true, dense).show(ui, |ui| {
-            ui.set_max_width((ui.available_width() - COPY - 4.0 - beside).min(560.0));
-            // The bubble sits on the right; its lines still read from the left.
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.add(egui::Label::new(RichText::new(text).color(t.text)).wrap());
-            });
+            let most = (ui.available_width() - COPY - 4.0 - beside).min(560.0);
+            // Laid out first, so the bubble takes the text's own width: a layout nested in this
+            // right-to-left row starts at its left edge and would stretch the bubble to `most`. The
+            // bubble sits on the right; its lines still read from the left.
+            let words = egui::WidgetText::from(RichText::new(text).color(t.text));
+            let words = words.into_galley(ui, Some(egui::TextWrapMode::Wrap), most, egui::TextStyle::Body);
+            ui.add(egui::Label::new(words));
         });
         let r = shown.response.rect;
         let top = r.top() + f32::from(margin(dense).top) - 1.0;
@@ -806,6 +809,41 @@ mod tests {
             h.step();
             let commands = &h.output().platform_output.commands;
             assert!(commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == text)), "{commands:?}");
+        }
+    }
+
+    /// A short message's bubble hugs its words on the right; a long one wraps and stays inside the
+    /// page, with room for the buttons beside it.
+    #[test]
+    fn a_short_message_has_a_narrow_bubble_on_the_right() {
+        use egui_kittest::Harness;
+        let long = "Make the list of customers open faster and keep the filters where they are. ".repeat(4);
+        // In a wide page and in one narrower than the widest bubble.
+        for page in [1200.0, 340.0] {
+            for beside in [0.0, 30.0] {
+                let bubble = |text: &str| {
+                    let text = text.to_owned();
+                    let h = Harness::builder().with_size(Vec2::new(page, 600.0)).build_ui_state(
+                        move |ui, out: &mut Option<(egui::Rect, egui::Pos2, egui::Rect)>| {
+                            theme::install_fonts(ui.ctx());
+                            egui_extras::install_image_loaders(ui.ctx());
+                            let all = ui.available_rect_before_wrap();
+                            let (r, at) = user_bubble_beside(ui, &text, false, beside);
+                            *out = Some((r, at, all));
+                        },
+                        None,
+                    );
+                    h.state().expect("the bubble was drawn")
+                };
+                let (short, at, all) = bubble("Try again");
+                let (wrapped, long_at, _) = bubble(&long);
+                let case = format!("{short:?} and {wrapped:?} in {all:?}, {beside} beside");
+                assert!(short.width() < wrapped.width() / 2.0, "a short message hugs its words: {case}");
+                assert!(wrapped.height() > short.height(), "a long one wraps: {case}");
+                assert!((short.right() - all.right()).abs() < 1.0 && (wrapped.right() - all.right()).abs() < 1.0, "both on the right: {case}");
+                assert!(at.x < short.left() && at.x > all.center().x, "the buttons stay beside the short bubble: {at:?}, {case}");
+                assert!(long_at.x >= all.left() - 0.5, "and have room beside the long one: {long_at:?}, {case}");
+            }
         }
     }
 

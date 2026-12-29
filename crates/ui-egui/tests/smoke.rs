@@ -5537,7 +5537,7 @@ fn the_builders_open_questions_wait_above_the_prompt_box() {
     assert!(region.contains_rect(line), "{line:?} is in Needs you {region:?}");
     open_the_open_questions(&mut h);
     let region = h.get_by_role_and_label(egui::accesskit::Role::Group, "Needs you").rect();
-    let question = h.get_by_label("May the original's logo and text be reused, or must they be placeholders?").rect();
+    let question = h.get_by_label("Question 1 of 1: May the original's logo and text be reused, or must they be placeholders?").rect();
     assert!(region.contains_rect(question), "{question:?} is in Needs you {region:?}");
     h.get_by_label("Answer and You decide write into your message; nothing is sent until you send it.");
 }
@@ -5558,8 +5558,8 @@ fn the_open_questions_past_the_first_five_unfold_in_place() {
     });
     h.run_steps(3);
     open_the_open_questions(&mut h);
-    h.get_by_label("Open question number 5?");
-    assert!(h.query_by_label("Open question number 6?").is_none(), "the sixth waits behind the disclosure");
+    h.get_by_label("Question 5 of 7: Open question number 5?");
+    assert!(h.query_by_label("Question 6 of 7: Open question number 6?").is_none(), "the sixth waits behind the disclosure");
     let more = h.get_by_label("Show 2 more");
     assert_eq!(more.accesskit_node().role(), egui::accesskit::Role::DisclosureTriangle);
     assert_eq!(more.accesskit_node().data().is_expanded(), Some(false), "it says it is folded");
@@ -5567,13 +5567,13 @@ fn the_open_questions_past_the_first_five_unfold_in_place() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(10);
-    h.get_by_label("Open question number 6?");
-    h.get_by_label(&long);
+    h.get_by_label("Question 6 of 7: Open question number 6?");
+    h.get_by_label(&format!("Question 7 of 7: {long}"));
     let fewer = h.get_by_label("Show fewer");
     assert_eq!(fewer.accesskit_node().data().is_expanded(), Some(true), "it says it is open");
     // The long question wraps inside "Needs you" rather than widening it (docs/pitfalls.md, #2943);
     // it is scrolled into view there first, since only what is in view is painted.
-    h.get_by_label(&long).scroll_to_me();
+    h.get_by_label(&format!("Question 7 of 7: {long}")).scroll_to_me();
     h.run_steps(5);
     let region = h.get_by_role_and_label(egui::accesskit::Role::Group, "Needs you").rect();
     let shapes = &h.output().shapes;
@@ -5585,14 +5585,14 @@ fn the_open_questions_past_the_first_five_unfold_in_place() {
     }
     h.get_by_label("Show fewer").click();
     h.run_steps(10);
-    assert!(h.query_by_label("Open question number 6?").is_none(), "folded again");
+    assert!(h.query_by_label("Question 6 of 7: Open question number 6?").is_none(), "folded again");
     // Unfolded, they stay unfolded when the window narrows and the details fold to a tab.
     h.get_by_label("Show 2 more").click();
     h.run_steps(10);
     h.set_size(egui::vec2(760.0, 820.0));
     // Sizes measured on one frame are used on the next.
     h.run_steps(5);
-    h.get_by_label("Open question number 6?");
+    h.get_by_label("Question 6 of 7: Open question number 6?");
     h.get_by_label("Show fewer");
     // The details, opened over the feed, don't list them a second time.
     h.get_by_label("Show the side panel").focus();
@@ -5600,7 +5600,7 @@ fn the_open_questions_past_the_first_five_unfold_in_place() {
     h.key_press(egui::Key::Enter);
     h.run_steps(10);
     h.get_by_label("Fold the side panel");
-    assert_eq!(h.query_all_by_label("Open question number 6?").count(), 1, "listed once, in Needs you");
+    assert_eq!(h.query_all_by_label("Question 6 of 7: Open question number 6?").count(), 1, "listed once, in Needs you");
 }
 
 #[test]
