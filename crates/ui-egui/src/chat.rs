@@ -113,8 +113,21 @@ pub fn describe_value(v: &Value) -> String {
     }
 }
 
-/// Questions to suggest for a kind of target.
-pub fn suggestions(kind: Option<TargetKind>) -> Vec<&'static str> {
+/// Questions about what a program talks to over the network. Only an AI can answer them: without
+/// one, the built-in engines just repeat the first-look card (#3397).
+const NETWORK_QUESTIONS: [&str; 4] = ["What does it send over the internet?", "Does it talk to the internet?", "Which servers does it talk to?", "Which websites does it load?"];
+
+/// Questions to suggest for a kind of target. Without an AI set up, only the questions the
+/// built-in engines can answer are offered.
+pub fn suggestions(kind: Option<TargetKind>, ai_set_up: bool) -> Vec<&'static str> {
+    let mut all = suggestions_for_kind(kind);
+    if !ai_set_up {
+        all.retain(|q| !NETWORK_QUESTIONS.contains(q));
+    }
+    all
+}
+
+fn suggestions_for_kind(kind: Option<TargetKind>) -> Vec<&'static str> {
     use TargetKind::*;
     match kind {
         None => vec!["What can Craft Anything do?", "How do I open an app?", "Is it safe to look inside programs?"],
@@ -196,9 +209,10 @@ fn target_card(app: &mut CraftApp, ui: &mut Ui) {
         widgets::caption(ui, "Try asking");
         ui.add_space(theme::space::XS);
         let kind = app.view.active_target().map(|t| t.kind);
+        let ai_set_up = app.state.backend.is_some();
         ui.spacing_mut().item_spacing.y = theme::space::SM;
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-            for q in suggestions(kind) {
+            for q in suggestions(kind, ai_set_up) {
                 if widgets::suggestion(ui, q).clicked() {
                     app.send(&tr(q), true);
                 }
@@ -855,9 +869,21 @@ mod tests {
     #[test]
     fn every_kind_has_suggestions() {
         for k in [TargetKind::Elf, TargetKind::Apk, TargetKind::Asar, TargetKind::Text, TargetKind::Unknown, TargetKind::Directory] {
-            assert!(suggestions(Some(k)).len() >= 2);
+            assert!(suggestions(Some(k), true).len() >= 2);
+            assert!(suggestions(Some(k), false).len() >= 2);
         }
-        assert!(!suggestions(None).is_empty());
+        assert!(!suggestions(None, true).is_empty());
         assert!(describe_value(&serde_json::json!({"a_b": 1})).contains("a b"));
+    }
+
+    #[test]
+    fn without_an_ai_no_suggestion_asks_about_the_network() {
+        // With an AI, a program's network question is offered; without one it would only repeat the first look.
+        assert!(suggestions(Some(TargetKind::Elf), true).contains(&"What does it send over the internet?"));
+        for k in [TargetKind::Elf, TargetKind::Pe, TargetKind::Managed, TargetKind::Apk, TargetKind::Asar] {
+            let offered = suggestions(Some(k), false);
+            assert!(!offered.is_empty());
+            assert!(offered.iter().all(|q| !NETWORK_QUESTIONS.contains(q)), "{k:?}: {offered:?}");
+        }
     }
 }
