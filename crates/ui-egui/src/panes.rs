@@ -72,7 +72,8 @@ const TAB_IN: f32 = 6.0;
 const STRIP: f32 = 8.0;
 /// How much of the page a pane open over it leaves in view, at the least.
 const OVER_GAP: f32 = 48.0;
-/// How wide the tab's target is, at the least: its drawn 16 points and room on the page side.
+/// How wide the tab's target is, at the least: its drawn 16 points and room beside them
+/// ([`target_rect`]).
 const TARGET_W: f32 = 24.0;
 /// The room between a tab's target and what is on the page beside it.
 const TAB_GAP: f32 = 4.0;
@@ -450,26 +451,30 @@ pub fn clear_of_tabs(margin: egui::Margin) -> egui::Margin {
     egui::Margin { left: margin.left.max(reach - TAB_IN as i8), right: margin.right.max(reach), ..margin }
 }
 
-/// How far a project's side panel's tab is drawn into the page, from the page's right edge: beside
-/// the page only the part that stands out of the pane; folded (or in a window too narrow for it
-/// beside the page), the whole tab, which sits at the window's edge.
+/// How far a project's side panel's tab takes clicks into the page, from the page's right edge, so
+/// the page's scroll bars can stay out of it: half its target beside the panel; folded (or in a
+/// window too narrow for it beside the page), all of it, which sits at the window's edge.
 pub fn side_tab_reach(app: &CraftApp) -> f32 {
-    if app.state.panes.narrow(Pane::Side) || app.state.side_folded { TAB.x } else { TAB.x - TAB_IN }
+    if app.state.panes.narrow(Pane::Side) || app.state.side_folded { TARGET_W } else { TARGET_W / 2.0 }
 }
 
-/// Where the tab takes a click: the drawn tab, widened on the page's side (never over the pane's
-/// own contents) to a target of [`TARGET_W`].
-fn target_rect(pane: Pane, tab: Rect) -> Rect {
-    let more = (TARGET_W - tab.width()).max(0.0);
+/// Where the tab takes a click: the drawn tab, widened to a target of [`TARGET_W`]. The sidebar's
+/// is widened over the page's margin (its own contents come close to its edge). The side panel's
+/// is centred on the panel's edge, half in the panel's wide inset, where nothing is, because the
+/// page's scroll bar runs beside the other half; folded, it ends at the window's edge.
+fn target_rect(ctx: &egui::Context, pane: Pane, tab: Rect, edge_x: f32) -> Rect {
     match pane {
-        Pane::Sidebar => Rect::from_min_max(tab.min, pos2(tab.right() + more, tab.bottom())),
-        Pane::Side => Rect::from_min_max(pos2(tab.left() - more, tab.top()), tab.max),
+        Pane::Sidebar => Rect::from_min_max(tab.min, pos2(tab.right().max(tab.left() + TARGET_W), tab.bottom())),
+        Pane::Side => {
+            let right = (edge_x + TARGET_W / 2.0).min(ctx.content_rect().right()).max(tab.right());
+            Rect::from_min_max(pos2((right - TARGET_W).min(tab.left()), tab.top()), pos2(right, tab.bottom()))
+        }
     }
 }
 
 /// The tab, on a layer of its own over the page, so the part that stands out isn't covered.
 fn handle_area(ctx: &egui::Context, app: &mut CraftApp, pane: Pane, edge_x: f32, y: f32) {
-    let rect = target_rect(pane, tab_rect(pane, edge_x, y));
+    let rect = target_rect(ctx, pane, tab_rect(pane, edge_x, y), edge_x);
     egui::Area::new(Id::unique(("pane-handle-area", pane)))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min)
@@ -485,7 +490,7 @@ fn handle(ui: &mut Ui, app: &mut CraftApp, pane: Pane, edge_x: f32, y: f32) {
     let t = Tokens::get(ui.ctx());
     let open = is_open(app, pane);
     let rect = tab_rect(pane, edge_x, y);
-    let target = target_rect(pane, rect);
+    let target = target_rect(ui.ctx(), pane, rect, edge_x);
     ui.expand_to_include_rect(target);
     let id = Id::unique(("pane-handle", pane));
     let resp = ui.interact(target, id, Sense::click());

@@ -1714,10 +1714,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let width = ui.available_width();
         // The feed and the prompt box scroll, and a scroll area keeps `SCROLL_ROOM` beside its
         // content for its bar: a column as wide as the page puts the bar in the page's right
-        // margin. Beside the side panel the margin holds it clear of the panel's tab; with the
-        // panel folded, its tab stands further into the margin and the bar ran under it (the
-        // smallest window at 200%), so the column leaves what the margin can't. In a wide page
-        // it is centred as before.
+        // margin. Beside the side panel the margin holds it clear of where the panel's tab takes
+        // clicks; with the panel folded, its tab reaches further into the margin and the bar ran
+        // under it (the smallest window), so the column leaves what the margin can't. In a wide
+        // page it is centred as before.
         let bar_room = (theme::SCROLL_ROOM - (f32::from(margin.right) - crate::panes::side_tab_reach(app))).max(0.0);
         let max_w = (width - bar_room).clamp(0.0, 720.0);
         let pad = ((width - max_w) / 2.0).min(width - bar_room - max_w).max(0.0);

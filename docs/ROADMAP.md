@@ -3285,10 +3285,11 @@ branch and merged into that one after review and green checks.
 - [ ] Leave the time a build waited for the person's answers or approvals out of its estimate:
       record each wait (approvals and questions are answered in other processes too, so through
       the project's inbox) and subtract it from the round's time
-- [ ] The side panel's tab takes clicks 8 points into the page beside it, and a scroll bar by the
-      page's right edge (the project feed's, beside the open side panel) is under that strip by a
-      few points: give the tab's target and the bars room apart without changing the page's width
-      at ordinary sizes
+- [x] The side panel's tab took clicks 8 points into the page beside it, and a scroll bar by the
+      page's right edge (the project feed's, beside the open side panel) was under that strip by a
+      few points: the tab's target is centred on the panel's edge, half in the panel's empty inset,
+      and where the panel is folded in a small window the page leaves its bars room beside the
+      tab; the page's width at ordinary sizes is as it was — branch `bugfix/r2.14-ship-blockers`
 - [ ] Try the whole redesign in the running app on Windows, macOS and Linux and with a screen
       reader, and the change list, next requests and sample requests with a real builder: so
       far it has only tests and rendered pictures
