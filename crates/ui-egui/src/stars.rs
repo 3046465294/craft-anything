@@ -109,8 +109,8 @@ enum Pressed {
 }
 
 /// The starred messages in the side panel's Saved tab, in the conversation's order, each with who
-/// said it, when, and its first lines. Choosing one goes to it in the conversation; its two
-/// buttons open it in a window of its own and take its star off.
+/// said it, when, and its first lines. Choosing one goes to it in the conversation, as the
+/// first of its three buttons does; the others open it in a window of its own and take its star off.
 pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     let t = Tokens::get(ui.ctx());
     let starred = of(app, &ws.root);
@@ -173,7 +173,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
 }
 
-/// One row: who and when with the two buttons, then the message's first lines, cut to fit.
+/// One row: who and when with the three buttons, then the message's first lines, cut to fit.
 fn starred_row(ui: &mut Ui, id: Id, e: &craft_anything_ai::rebuild::feed::FeedEntry<'_>, builder: &str, t: &Tokens) -> Option<Pressed> {
     let words = message_actions::words(e.item)?;
     let who = feed_view::speaker_of(e.item, builder)?;
@@ -191,20 +191,30 @@ fn starred_row(ui: &mut Ui, id: Id, e: &craft_anything_ai::rebuild::feed::FeedEn
     let resp = ui.interact(rect, id, Sense::click());
     widgets::list_row_look(ui, &resp, rect, false);
     let top = Rect::from_min_size(rect.min + Vec2::splat(pad), vec2((width - 2.0 * pad).max(1.0), side));
-    // The right end: open, then the star.
+    // The right end: show, open, then the star.
     let star_at = Rect::from_min_size(pos2(top.right() - side, top.top()), Vec2::splat(side));
     let open_at = star_at.translate(vec2(-side - theme::space::XXS, 0.0));
+    let show_at = open_at.translate(vec2(-side - theme::space::XXS, 0.0));
     let glyph = theme::icon::SM;
     icons::paint(ui, Rect::from_min_size(pos2(top.left(), top.center().y - glyph / 2.0), Vec2::splat(glyph)), mark.icon, glyph, mark.tint);
-    let mut head = egui::text::LayoutJob::default();
-    head.append(&mark.name, 0.0, egui::TextFormat { font_id: theme::medium(theme::SMALL), color: t.text, ..Default::default() });
-    if let Some(w) = &when {
-        head.append(w, theme::space::SM, egui::TextFormat { font_id: egui::FontId::proportional(theme::CAPTION), color: t.text_dim, ..Default::default() });
-    }
+    // Short of room, the name is cut before when it was said.
     let name_at = top.left() + glyph + theme::space::XS;
-    head.wrap = egui::text::TextWrapping::truncate_at_width((open_at.left() - theme::space::XS - name_at).max(1.0));
-    let head = ui.fonts_mut(|f| f.layout_job(head));
-    ui.painter().galley(pos2(name_at, top.center().y - head.size().y / 2.0), head, t.text);
+    let mut room = (show_at.left() - theme::space::XS - name_at).max(1.0);
+    let line = |ui: &mut Ui, words: &str, font: egui::FontId, ink: egui::Color32, most: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(words.to_string(), font, ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(most);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let time = when.as_ref().map(|w| line(ui, w, egui::FontId::proportional(theme::CAPTION), t.text_dim, room));
+    if let Some(time) = &time {
+        room = (room - time.size().x - theme::space::SM).max(1.0);
+    }
+    let name = line(ui, &mark.name, theme::medium(theme::SMALL), t.text, room);
+    let time_at = name_at + name.size().x + theme::space::SM;
+    ui.painter().galley(pos2(name_at, top.center().y - name.size().y / 2.0), name, t.text);
+    if let Some(time) = time {
+        ui.painter().galley(pos2(time_at, top.center().y - time.size().y / 2.0), time, t.text_dim);
+    }
     ui.painter().galley(pos2(top.left(), top.bottom() + theme::space::XXS), lines, t.text);
     // The whole message is its name.
     resp.widget_info(|| {
@@ -219,6 +229,8 @@ fn starred_row(ui: &mut Ui, id: Id, e: &craft_anything_ai::rebuild::feed::FeedEn
         ui.set_max_width(ui.spacing().tooltip_width);
         ui.add(egui::Label::new(crate::evidence_ui::truncate(&words, TIP_CHARS)).wrap());
     });
+    // Its message is in the conversation, or it had no row: never off.
+    let shown = crate::outline::show_button(ui, show_at, id.with("show"), None);
     let opened = icons::button_at(ui, open_at, id.with("open"), icons::Meaning::OwnWindow.icon(), "Open in its own window");
     let unstarred = toggle(ui, star_at, id.with("star"), true);
     if opened.clicked() {
@@ -226,7 +238,7 @@ fn starred_row(ui: &mut Ui, id: Id, e: &craft_anything_ai::rebuild::feed::FeedEn
     } else if unstarred.clicked() {
         Some(Pressed::Unstar(e.id.clone()))
     } else {
-        resp.clicked().then(|| Pressed::GoTo(e.id.clone()))
+        (shown || resp.clicked()).then(|| Pressed::GoTo(e.id.clone()))
     }
 }
 

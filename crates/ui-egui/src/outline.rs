@@ -345,12 +345,25 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
 }
 
-/// Bring the feed's item `id` into view and give it the keyboard. In a narrow window the side
-/// panel, open over the feed, makes way.
+/// Bring the feed's item `id` into view and give it the keyboard. In a narrow window the pane open
+/// over the feed makes way.
 pub(crate) fn go_to(app: &mut CraftApp, root: &Path, id: FeedId) {
     app.outline.goto = Some((root.to_path_buf(), id));
-    if app.state.panes.over == Some(crate::panes::Pane::Side) {
-        crate::panes::set_open(app, crate::panes::Pane::Side, false);
+    if let Some(pane) = app.state.panes.over {
+        crate::panes::set_open(app, pane, false);
+    }
+}
+
+/// The button that goes to a message shown outside the conversation ([`go_to`]): the same one
+/// wherever a message is shown. With `why_not`, translated, it is off and says why.
+pub(crate) fn show_button(ui: &mut Ui, at: Rect, id: Id, why_not: Option<&str>) -> bool {
+    let icon = icons::Meaning::InPlace.icon();
+    match why_not {
+        None => icons::button_at(ui, at, id, icon, "Show in the conversation").clicked(),
+        Some(why) => {
+            icons::off_button_at(ui, at, id, icon, &tr("Show in the conversation"), why);
+            false
+        }
     }
 }
 

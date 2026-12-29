@@ -231,10 +231,23 @@ fn row(ui: &mut Ui, id: Id, s: &Selection, left: usize, t: &Tokens) -> Option<Pr
         tip = format!("{}\n{tip}", s.name);
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
-    let show = icons::button_at(ui, button(2), id.with("show"), Meaning::InPlace.icon(), "Show in the conversation, to change it");
+    let (show_id, icon) = (id.with("show"), Meaning::InPlace.icon());
+    let show = if left > 0 {
+        icons::button_at(ui, button(2), show_id, icon, "Show in the conversation, to change it").clicked()
+    } else {
+        icons::off_button_at(
+            ui,
+            button(2),
+            show_id,
+            icon,
+            &tr("Show in the conversation, to change it"),
+            &tr("Its messages are no longer in the conversation."),
+        );
+        false
+    };
     let rename = icons::button_at(ui, button(1), id.with("rename"), "pencil", "Rename this selection…");
     let remove = icons::button_at(ui, button(0), id.with("remove"), Meaning::Delete.icon(), "Remove this selection…");
-    if show.clicked() {
+    if show {
         Some(Pressed::Show)
     } else if rename.clicked() {
         Some(Pressed::Rename)
