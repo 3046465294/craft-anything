@@ -104,6 +104,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
             d.remove::<bool>(crate::selections::name_focused_id());
             d.insert_temp(egui::Id::unique("craft-modal-open"), false);
         });
+        crate::selections::give_back(app, ctx);
         return;
     };
     // A fresh area per opening: the shared area's size from the last dialog would otherwise cap

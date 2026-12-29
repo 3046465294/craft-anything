@@ -3294,6 +3294,8 @@ branch and merged into that one after review and green checks.
       the conversation, renamed or removed; the CLI and MCP have the same through the
       `project_selection_*` tools — branch `feature/r2.14-saved-selections`
 - [ ] Send a saved selection's messages to the builder with the next request, as what it is about
+- [ ] A pinned build's Rename and Delete dialogs, closed with Esc or a click outside, give the
+      keyboard back to what opened them, as a selection's do (`selections::give_back`)
 - [ ] Leave the time a build waited for the person's answers or approvals out of its estimate:
       record each wait (approvals and questions are answered in other processes too, so through
       the project's inbox) and subtract it from the round's time

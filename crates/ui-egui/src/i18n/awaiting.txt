@@ -582,6 +582,9 @@ Stopped selecting messages.
 from {name}
 A selection holds at most {n} messages, so these weren't added.
 Select messages first: point at one and press Select this message, or use the command Select messages.
+The conversation is still being read. Try again in a moment.
+Save or cancel the messages you're selecting first.
+The selected messages are already being saved.
 Save the selected messages…
 Copy the selected messages
 Open the selection in its own window

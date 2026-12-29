@@ -2026,3 +2026,14 @@ the keyboard shortcuts dialog, whose names don't wrap: at 200% in the smallest w
 letters fit. "Show the starred messages and selections" ran past the dialog's edge. Keep a
 command's name that short, and run `the_widest_dialogs_fit_the_smallest_window_at_200_percent`
 after adding one.
+
+**A file pruned against a copy read before the lock.** A change to the stars or the saved
+selections drops messages that are no longer in the conversation. The conversation was read before
+the lock was taken, so one that another process had just added and starred was "gone", and its star
+went without a word. Read everything a change is decided by inside the lock, and test it with the
+other process's work done just before the lock (`stars::before_lock`), not with sleeps.
+
+**A dialog that gave the keyboard back only from its own buttons.** Esc and a click outside close a
+dialog in `home::modals`, not in its body, and left the keyboard nowhere. A save that closed its
+dialog did too, since the button it went back to was off while it saved. Give the keyboard back
+where every way of closing passes, and test each way, and a failed save.

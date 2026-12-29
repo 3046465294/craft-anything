@@ -105,6 +105,12 @@ pub(crate) fn open_messages(app: &mut CraftApp, ctx: &egui::Context, messages: V
 }
 
 fn show(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, of: Of) {
+    // Named from the start, also when there is nothing to show in it yet.
+    let name = match &of {
+        Of::Message(_) => None,
+        Of::Saved(id) => Some(selections::find(app, &ws.root, *id).map_or_else(|| tr("Selected messages"), |s| s.name)),
+        Of::Messages(_) => Some(tr("Selected messages")),
+    };
     // Last is on top, and the first that Esc closes.
     let window = match app.message_windows.iter().position(|w| w.root == ws.root && w.of == of) {
         Some(i) => MessageWindow { front: true, ..app.message_windows.remove(i) },
@@ -112,7 +118,7 @@ fn show(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, of: Of) {
             root: ws.root.clone(),
             of,
             project: ws.manifest.name.clone(),
-            title: String::new(),
+            title: name.map_or_else(|| ws.manifest.name.clone(), |name| titled(&name, &ws.manifest.name)),
             front: true,
             embedded: ctx.embed_viewports(),
             from: ctx.memory(|m| m.focused()),
@@ -120,6 +126,11 @@ fn show(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, of: Of) {
         },
     };
     app.message_windows.push(window);
+}
+
+/// A window's title: whose words, or the selection's name, and the project's.
+fn titled(name: &str, project: &str) -> String {
+    format!("{name} · {project}")
 }
 
 /// Close the top message window drawn inside the app's own, for Esc there. False when there is
@@ -216,8 +227,8 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
             }),
         };
         match &shown {
-            Shown::One(m, _) => w.title = format!("{} · {}", m.who.name, w.project),
-            Shown::Many(name, ..) => w.title = format!("{name} · {}", w.project),
+            Shown::One(m, _) => w.title = titled(&m.who.name, &w.project),
+            Shown::Many(name, ..) => w.title = titled(name, &w.project),
             Shown::Nothing(_) => {}
         }
         let pressed = window(app, ctx, w, &shown);
@@ -257,8 +268,10 @@ fn content<'a>(
     t: &Tokens,
 ) -> Shown<'a> {
     let feed = &app.state.feed;
+    // While the conversation is read again, the one read before is still here: only what isn't in it
+    // waits. A window emptied meanwhile would lose its place.
     let reading = crate::project::reading_conversation(app, &w.root);
-    match &w.of {
+    let shown = match &w.of {
         Of::Message(id) => {
             let message = feed.position(id).and_then(|i| said(id.clone(), feed.get(i)?, feed.at_ms(i), 0, builder, t));
             match message {
@@ -267,7 +280,6 @@ fn content<'a>(
                 None => Shown::Nothing(tr("This message is no longer in the conversation.")),
             }
         }
-        _ if reading => Shown::Nothing(tr("Reading the conversation")),
         Of::Messages(numbers) => many(feed, numbers, tr("Selected messages"), builder, t),
         Of::Saved(id) => match saved {
             Ok(list) => match list.iter().find(|s| s.id == *id) {
@@ -276,6 +288,10 @@ fn content<'a>(
             },
             Err(why) => Shown::Nothing(format!("{} {why}", tr("Selections couldn't be read:"))),
         },
+    };
+    match shown {
+        Shown::Many(_, said, gone) if reading && said.is_empty() && gone > 0 => Shown::Nothing(tr("Reading the conversation")),
+        shown => shown,
     }
 }
 
@@ -463,4 +479,75 @@ fn left_out(ui: &mut Ui, n: usize) {
     ui.painter().galley(at.min, galley, t.text_dim);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
     ui.add_space(theme::space::SM);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::state::UserItem;
+    use craft_anything_engine::workspace::{TargetRef, selections as saved_selections};
+
+    /// A project with two messages in its saved conversation, and their numbers.
+    pub(crate) fn project() -> (tempfile::TempDir, Workspace, Vec<u64>) {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut feed = craft_anything_engine::feed::load_for_write(&ws);
+        feed.clear();
+        feed.extend(["Make a notes app", "Add tags"].map(|t| FeedItem::User(UserItem::Text(t.into()))));
+        craft_anything_engine::feed::save(&ws.root, &mut feed).unwrap();
+        let n = craft_anything_engine::feed::load(&ws).entries().filter_map(|e| e.id.number()).collect();
+        (d, ws, n)
+    }
+
+    /// The app with `ws` open and its conversation read.
+    pub(crate) fn opened(ws: &Workspace) -> CraftApp {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.open_workspace(ws.clone());
+        let started = std::time::Instant::now();
+        while crate::project::reading_conversation(&app, &ws.root) {
+            assert!(started.elapsed().as_secs() < 10, "the conversation was read");
+            app.take_finished_jobs();
+            app.poll_run();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app
+    }
+
+    /// What the last window opened shows now: how many messages, or why there are none.
+    fn shown(app: &mut CraftApp, ws: &Workspace) -> Result<usize, String> {
+        let saved = selections::of(app, &ws.root);
+        let w = app.message_windows.last().unwrap();
+        match content(app, w, &HashSet::new(), &saved, "The builder", &Tokens::get(&egui::Context::default())) {
+            Shown::One(..) => Ok(1),
+            Shown::Many(_, said, _) => Ok(said.len()),
+            Shown::Nothing(why) => Err(why),
+        }
+    }
+
+    /// A selection's window keeps its messages, and so its place, while the same conversation is
+    /// read again; opened before it was read at all, it says so and has its name already.
+    #[test]
+    fn a_selections_window_keeps_its_messages_while_the_conversation_is_read_again() {
+        let (_d, ws, n) = project();
+        let id = saved_selections::save(&ws, "Kept", &n, Default::default()).unwrap().id;
+        let ctx = egui::Context::default();
+        for of in [Of::Saved(id), Of::Messages(n.clone())] {
+            let mut app = opened(&ws);
+            show(&mut app, &ctx, &ws, of.clone());
+            assert_eq!(shown(&mut app, &ws), Ok(n.len()));
+            app.read_conversation(&ws);
+            assert!(crate::project::reading_conversation(&app, &ws.root));
+            assert_eq!(shown(&mut app, &ws), Ok(n.len()), "{of:?}: while it is read again");
+            // One of its messages was gone before: the others still show.
+            app.state.feed.remove(0);
+            assert_eq!(shown(&mut app, &ws), Ok(n.len() - 1), "{of:?}");
+
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            app.open_workspace(ws.clone());
+            show(&mut app, &ctx, &ws, of.clone());
+            assert_eq!(shown(&mut app, &ws), Err(tr("Reading the conversation")), "{of:?}");
+            let name = if of == Of::Saved(id) { "Kept" } else { "Selected messages" };
+            assert!(app.message_windows[0].title.contains(name), "{of:?}: {}", app.message_windows[0].title);
+        }
+    }
 }

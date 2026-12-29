@@ -27,6 +27,11 @@ pub struct Selections {
     read: HashMap<PathBuf, Result<Arc<Vec<Selection>>, String>>,
     /// Changes on their way, by job.
     jobs: HashMap<u64, (PathBuf, Change)>,
+    /// The frame the Saved tab was last drawn in.
+    drawn: Option<u64>,
+    /// Where the keyboard goes once the dialog about a selection is gone, however it is closed: the
+    /// row's button that opened it, or what `remove_modal` says instead ([`give_back`]).
+    back: Option<Id>,
 }
 
 /// A change on its way.
@@ -34,7 +39,7 @@ enum Change {
     Save,
     Update,
     Rename,
-    Remove(u32),
+    Remove,
 }
 
 impl Selections {
@@ -49,6 +54,25 @@ impl Selections {
 pub fn of(app: &mut CraftApp, root: &Path) -> Result<Arc<Vec<Selection>>, String> {
     let read = app.selections.read.entry(root.to_path_buf());
     read.or_insert_with(|| selections::read(root).map(Arc::new).map_err(|e| e.for_people())).clone()
+}
+
+/// `root`'s saved selection `id`, as [`of`] has it.
+pub(crate) fn find(app: &mut CraftApp, root: &Path, id: u32) -> Option<Selection> {
+    of(app, root).ok()?.iter().find(|s| s.id == id).cloned()
+}
+
+/// Read `root`'s stars and selections again when they are next shown: a build, the CLI or an agent
+/// may have changed them while the project was open.
+pub(crate) fn read_again(app: &mut CraftApp, root: &Path) {
+    app.stars.read_again(root);
+    app.selections.forget(root);
+}
+
+/// The dialog about a selection is gone: the keyboard goes back to what opened it.
+pub(crate) fn give_back(app: &mut CraftApp, ctx: &egui::Context) {
+    if let Some(to) = app.selections.back.take() {
+        ctx.memory_mut(|m| m.request_focus(to));
+    }
 }
 
 /// "1 message", "{n} messages".
@@ -75,8 +99,13 @@ pub(crate) fn as_text(feed: &Feed, wanted: &HashSet<u64>, builder: &str) -> Stri
 
 // ---- the Saved tab ------------------------------------------------------------------------------
 
-/// The side panel's Saved tab: the starred messages, then the saved selections.
+/// The side panel's Saved tab: the starred messages, then the saved selections, read again each
+/// time the tab is opened.
 pub fn tab(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    if app.selections.drawn.replace(frame).is_none_or(|last| last + 1 < frame) {
+        read_again(app, &ws.root);
+    }
     section(ui, "Starred messages");
     crate::stars::show(app, ui, ws);
     ui.add_space(theme::space::XL);
@@ -148,15 +177,16 @@ fn list(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         node.set_bounds(egui::accesskit::Rect { x0: r.min.x.into(), y0: r.min.y.into(), x1: r.max.x.into(), y1: r.max.y.into() });
     });
     let Some((s, p)) = pressed else { return };
-    let dialog = match p {
+    let (dialog, button) = match p {
         Pressed::Open => return crate::message_window::open_saved(app, ui.ctx(), s.id),
-        Pressed::Show => return selecting::show_saved(app, ui.ctx(), ws, s),
+        Pressed::Show => return selecting::show_saved(app, ui.ctx(), ws, s.id),
         Pressed::Rename => {
             app.state.rename_input.clone_from(&s.name);
-            Modal::SelectionRename(ws.root.clone(), s.id)
+            (Modal::SelectionRename(ws.root.clone(), s.id), "rename")
         }
-        Pressed::Remove => Modal::SelectionRemove(ws.root.clone(), s.id),
+        Pressed::Remove => (Modal::SelectionRemove(ws.root.clone(), s.id), "remove"),
     };
+    app.selections.back = Some(row_id(&ws.root, s.id).with(button));
     app.state.modal = Some(dialog);
 }
 
@@ -260,14 +290,14 @@ pub fn rename_modal(app: &mut CraftApp, ui: &mut Ui, root: &Path, id: u32, close
         }
         *close |= widgets::secondary(ui, None, "Cancel").clicked();
     });
-    if *close {
-        ui.memory_mut(|m| m.request_focus(row_id(root, id).with("rename")));
-    }
 }
 
 pub fn remove_modal(app: &mut CraftApp, ui: &mut Ui, root: &Path, id: u32, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    let Some(name) = of(app, root).ok().and_then(|l| l.iter().find(|s| s.id == id).map(|s| s.name.clone())) else {
+    // Without its row, the keyboard goes to the tab it was in.
+    let tab = crate::project_side::tab_focus_id(SideTab::Saved);
+    let Some(name) = find(app, root, id).map(|s| s.name) else {
+        app.selections.back = Some(tab);
         *close = true;
         return;
     };
@@ -276,22 +306,15 @@ pub fn remove_modal(app: &mut CraftApp, ui: &mut Ui, root: &Path, id: u32, close
     let what = tr("Only the selection goes; its messages stay in the conversation. This can't be undone.");
     ui.add(egui::Label::new(RichText::new(what).color(t.text_dim)).wrap());
     ui.add_space(theme::space::MD);
-    let mut to = None;
     ui.horizontal(|ui| {
         if widgets::danger(ui, Some(Meaning::Delete.icon()), "Remove the selection").clicked() {
             let job = app.act(REMOVE_TOOL, json!({"project": root, "id": id}), tr("Remove the selection"));
-            app.selections.jobs.insert(job, (root.to_path_buf(), Change::Remove(id)));
-            // The row goes: the keyboard goes to the tab it was in.
-            to = Some(crate::project_side::tab_focus_id(SideTab::Saved));
+            app.selections.jobs.insert(job, (root.to_path_buf(), Change::Remove));
+            app.selections.back = Some(tab);
+            *close = true;
         }
-        if widgets::primary(ui, "Keep it").clicked() {
-            to = Some(row_id(root, id).with("remove"));
-        }
+        *close |= widgets::primary(ui, "Keep it").clicked();
     });
-    if let Some(to) = to {
-        ui.memory_mut(|m| m.request_focus(to));
-        *close = true;
-    }
 }
 
 impl CraftApp {
@@ -317,34 +340,23 @@ impl CraftApp {
         }
         let Some((root, change)) = known else { return };
         self.selections.forget(&root);
-        let saving = self.selecting.as_ref().is_some_and(|s| s.saving == Some(job));
+        selecting::save_done(self, job, result.is_ok());
         match result {
             Ok(v) => {
-                if saving {
-                    self.selecting = None;
-                }
                 let name = v.pointer("/selection/name").and_then(Value::as_str).unwrap_or_default();
                 let words = match change {
                     Change::Save => trf("Saved {name}. It's in the side panel, under Saved.", &[("name", name)]),
                     Change::Update => trf("Updated {name}.", &[("name", name)]),
                     Change::Rename => trf("Renamed to {name}.", &[("name", name)]),
-                    Change::Remove(id) => {
-                        if let Some(s) = self.selecting.as_mut().filter(|s| s.root == root) {
-                            s.opened.take_if(|(opened, _)| *opened == id);
-                        }
-                        tr("Selection removed.")
-                    }
+                    Change::Remove => tr("Selection removed."),
                 };
                 self.toast(words, false);
             }
             Err(e) => {
-                if saving && let Some(s) = self.selecting.as_mut() {
-                    s.saving = None;
-                }
                 let lead = match change {
                     Change::Save => tr("The selection wasn't saved."),
                     Change::Update | Change::Rename => tr("The selection wasn't changed."),
-                    Change::Remove(_) => tr("The selection wasn't removed."),
+                    Change::Remove => tr("The selection wasn't removed."),
                 };
                 self.toast(format!("{lead} {}", e.for_people()), true);
             }
