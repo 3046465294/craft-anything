@@ -115,6 +115,10 @@ impl CraftApp {
         let Some(n) = id.number() else {
             return self.toast(tr("This message isn't saved yet, so it can't be starred. Try again once the build has saved it."), true);
         };
+        // A read that failed is tried once more: what stopped it may be over.
+        if unreadable(self, &root).is_some() {
+            self.stars.forget(&root);
+        }
         if let Some(why) = unreadable(self, &root) {
             return self.toast(why, true);
         }

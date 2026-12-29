@@ -418,8 +418,10 @@ impl CraftApp {
             self.preview = None;
             self.read_conversation(&ws);
             self.load_asked(&ws);
-            // Another window, the CLI or an agent may have changed what waits for after its build.
+            // Another window, the CLI or an agent may have changed what waits for after its build,
+            // or its stars.
             self.follow_ups.forget(&ws.root);
+            self.stars.forget(&ws.root);
         }
         // Keep what the early poll refreshed for this project; a different project takes the
         // sidebar's workspace.
@@ -3976,6 +3978,38 @@ mod tests {
         let ws = ready_with_queued(d.path(), "Alpha", &["Add a dark theme"]);
         let mut app = app_with_runs(&rebuild::StandIns::new());
         app.open_workspace(ws.clone());
+    /// Stars another program changed show when the project is opened again, and one failed read
+    /// doesn't stop starring until the app restarts.
+    #[test]
+    fn stars_are_read_again_on_opening_and_after_a_failed_read() {
+        use craft_anything_engine::feed;
+        use craft_anything_engine::workspace::stars;
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (ready_with_queued(d.path(), "Alpha", &[]), ready_with_queued(d.path(), "Beta", &[]));
+        let mut saved = feed::load_for_write(&a);
+        saved.push(FeedItem::User(UserItem::Text("Make it blue".into())));
+        feed::save(&a.root, &mut saved).unwrap();
+        let id = saved.id(saved.len() - 1).unwrap();
+        let mut app = app_with_runs(&rebuild::StandIns::new());
+        app.open_workspace(a.clone());
+        settle_conversation(&mut app);
+        assert!(crate::stars::of(&mut app, &a.root).is_empty());
+        stars::add(&a, id.number().unwrap()).unwrap();
+        app.open_workspace(b);
+        app.open_workspace(a.clone());
+        assert_eq!(crate::stars::of(&mut app, &a.root).len(), 1, "read again on opening");
+
+        let file = a.root.join(stars::STARS_FILE);
+        let whole = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        app.stars.forget(&a.root);
+        assert!(crate::stars::unreadable(&mut app, &a.root).is_some());
+        std::fs::write(&file, whole).unwrap();
+        app.set_star(&id, false);
+        settle(&mut app);
+        assert!(stars::read(&a.root).unwrap().is_empty(), "tried again, not refused");
+    }
+
         settle_conversation(&mut app);
         let question = craft_anything_engine::inbox::Request {
             id: "q1".into(),
