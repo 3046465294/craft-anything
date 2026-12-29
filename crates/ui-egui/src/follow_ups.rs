@@ -418,7 +418,7 @@ mod tests {
         let (_d, root, app) = queued_after_the_end(false);
         assert!(!app.starting(&root));
         assert_eq!(held(&app, &root), Some(Held::Hold(Hold::Stopped)), "held, with why");
-        let said = app.state.keys.said.clone().unwrap_or_default();
+        let said = app.state.keys.said.words.clone().unwrap_or_default();
         assert!(said.contains(&Held::Hold(Hold::Stopped).words()) && !said.contains("runs when this build finishes"), "{said}");
     }
 }

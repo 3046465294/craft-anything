@@ -522,6 +522,8 @@ Held: the build stopped before it was ready.
 Held: the build was paused.
 Held: something needs you first.
 Held: it couldn't start.
+Close the open dialog first.
+There's no room here for what needs you. Make the window taller or zoom out to see it.
 It couldn't start: no builder is set up on this computer. Set one up in Settings.
 Pictures and videos can't be queued yet: send them with a note, or remove them to queue the words.
 A question is answered straight away, so it isn't queued. Switch to Change it to queue a request.

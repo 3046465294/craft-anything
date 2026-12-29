@@ -3093,6 +3093,7 @@ impl CraftApp {
     /// Every command's keys (`keys::dispatch`, from the command table), and Esc to close what's on
     /// top (the palette, a dialog, Settings, the update window, the find bar) or go back home.
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        panes::follow_page(self, ctx);
         keys::dispatch(self, ctx);
         // After the dispatcher: a two-step shortcut's Esc is its own.
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));

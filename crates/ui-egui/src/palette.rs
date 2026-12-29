@@ -315,12 +315,29 @@ pub(crate) fn toggle(app: &mut CraftApp) {
     }
 }
 
+/// Whether `c` opens a dialog. Turning Deep mode on may (it offers to get Ghidra).
+fn opens_dialog(app: &CraftApp, c: AppCommand) -> bool {
+    match c {
+        AppCommand::Shortcuts | AppCommand::RenameProject | AppCommand::ProjectLimits | AppCommand::DeleteProject => true,
+        AppCommand::ToggleDeep => !app.settings.deep_mode,
+        _ => false,
+    }
+}
+
 /// Runs one of the app's own commands, from the palette, its keys, a menu or the macOS menu bar.
 pub(crate) fn run_app_command(app: &mut CraftApp, ctx: &egui::Context, c: AppCommand) {
     // What only a project's page has says so anywhere else.
     // Away from one, nothing needs the person there either, which is what Go to what needs you says.
     if commands::get(c).scope == commands::Scope::Project && c != AppCommand::NeedsYou && !commands::on_project(app) {
         return app.toast(tr("Open a project first."), true);
+    }
+    // One dialog at a time: a second would take the first one's place with what was typed in it,
+    // and leave what waits on it (a build after Ghidra) waiting.
+    if app.state.modal.is_some() && opens_dialog(app, c) {
+        if c != AppCommand::Shortcuts || app.state.modal != Some(crate::state::Modal::Shortcuts) {
+            app.toast(tr("Close the open dialog first."), true);
+        }
+        return;
     }
     match c {
         AppCommand::Palette => toggle(app),

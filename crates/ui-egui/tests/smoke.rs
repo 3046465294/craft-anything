@@ -8395,6 +8395,57 @@ fn a_narrow_window_opens_the_side_panel_over_the_feed_and_escape_closes_it() {
     assert!(h.get_by_label("New project").rect().width() <= 60.0, "back to its icons");
 }
 
+/// A pane open over the page goes with the page: on another screen, or on another project, nothing
+/// is dimmed and Escape isn't spent on a panel that isn't there.
+#[test]
+fn a_pane_over_the_page_closes_when_the_page_changes() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let other = Workspace::create(d.path(), "Other", "A notes app", TargetRef::None).unwrap();
+    for to_project in [false, true] {
+        let mut h = pane_harness(egui::vec2(760.0, 820.0));
+        h.get_by_label("Show the side panel").click();
+        h.run_steps(SETTLE);
+        assert_eq!(h.state().state.panes.over, Some(Pane::Side));
+        if to_project {
+            h.state_mut().open_workspace(other.clone());
+        } else {
+            h.state_mut().state.screen = Screen::Home;
+        }
+        h.run_steps(SETTLE);
+        assert_eq!(h.state().state.panes.over, None);
+        h.state_mut().state.screen = Screen::Project;
+        h.run_steps(SETTLE);
+        assert!(h.query_by_label("Open folder").is_none(), "and doesn't come back by itself");
+        // On another project the keyboard stays on the tab it was on; away from one the tab is gone.
+        assert!(to_project || !h.get_by_label("Show the side panel").is_focused(), "nor take the keyboard");
+    }
+}
+
+/// A dialog's keys and commands never put a second dialog in the place of an open one, which would
+/// drop what was typed in it and what waits on it.
+#[test]
+fn a_command_that_opens_a_dialog_leaves_the_open_one() {
+    use craft_anything_ui_egui::state::Modal;
+    let mut h = pane_harness(egui::vec2(1280.0, 820.0));
+    h.state_mut().state.modal = Some(Modal::Ghidra);
+    h.run_steps(2);
+    for query in ["Keyboard shortcuts", "Rename the project"] {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        h.run_steps(2);
+        h.state_mut().state.palette.query = query.into();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(SETTLE);
+        assert_eq!(h.state().state.modal, Some(Modal::Ghidra), "{query}");
+    }
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(SETTLE);
+    assert_eq!(h.state().state.modal, Some(Modal::Ghidra), "nor by its keys");
+    assert!(h.state().state.toasts.iter().any(|(t, _)| t.contains("Close the open dialog first")), "it says why");
+}
+
 #[test]
 fn the_palette_folds_and_shows_the_panes_as_their_tabs_do() {
     let palette = |h: &mut Harness<'static, CraftApp>, command: &str| {

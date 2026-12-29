@@ -1820,12 +1820,6 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         };
         let queued_shown = !queued.is_empty() || queued_error.is_some();
         let needs_you = !pending.is_empty() || !unknowns.is_empty() || !suggestions.is_empty() || queued_shown;
-        // "Go to what needs you": the keyboard goes to the region's first entry, never to a choice.
-        if std::mem::take(&mut app.state.focus_needs_you)
-            && !crate::needs_you::ask_focus(ui.ctx(), &ws.root, &app.state.feed, &unknowns, queued_shown, !suggestions.is_empty())
-        {
-            app.toast(tr("Nothing needs you right now."), false);
-        }
         // The region's height is measured each frame, like the composer's, and the feed gets the rest.
         let region_id = egui::Id::unique(("needs-you-height", &ws.root));
         // The prompt box itself (and what's above it in the composer) is never squeezed; the rows
@@ -1853,6 +1847,20 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 cap.max(region_need.usual.min(most))
             }
         };
+        // "Go to what needs you": the keyboard goes to the region's first entry, never to a choice.
+        // With no room for the region a request's whole card is in the feed, so it goes there; the
+        // rest has no other place, so what to do is said. Nothing is left asked for later.
+        if std::mem::take(&mut app.state.focus_needs_you) {
+            if !needs_you {
+                app.toast(tr("Nothing needs you right now."), false);
+            } else if region_cap > 0.0 {
+                crate::needs_you::ask_focus(ui.ctx(), &ws.root, &app.state.feed, &unknowns, queued_shown, !suggestions.is_empty());
+            } else if let Some(first) = pending.first() {
+                app.outline.goto = Some((ws.root.clone(), first.id.clone()));
+            } else {
+                app.toast(tr("There's no room here for what needs you. Make the window taller or zoom out to see it."), true);
+            }
+        }
         // Pinned plans, picture tiles and controls share the same height as the draft. Use
         // their measured height so a draft cannot grow into space they already occupy, nor into
         // what a waiting request needs to be answered.
@@ -2627,7 +2635,7 @@ fn note_focused_item(
 
 /// The id of a feed item's own place for the keyboard, which it has only while the outline sends
 /// the keyboard to it and until the keyboard leaves it.
-fn item_anchor(root: &Path, id: &FeedId) -> egui::Id {
+pub(crate) fn item_anchor(root: &Path, id: &FeedId) -> egui::Id {
     egui::Id::unique(("feed-item-anchor", root, id))
 }
 
@@ -3970,14 +3978,6 @@ mod tests {
         assert_eq!(waiting(&app), "", "still queued, so not in the box as well");
     }
 
-    /// A question saved in the project holds its queue also while its conversation is still being
-    /// read, when the feed can't show it yet.
-    #[test]
-    fn a_question_on_disk_holds_the_queue_before_the_conversation_is_read() {
-        let d = tempfile::tempdir().unwrap();
-        let ws = ready_with_queued(d.path(), "Alpha", &["Add a dark theme"]);
-        let mut app = app_with_runs(&rebuild::StandIns::new());
-        app.open_workspace(ws.clone());
     /// Stars another program changed show when the project is opened again, and one failed read
     /// doesn't stop starring until the app restarts.
     #[test]
@@ -4010,6 +4010,14 @@ mod tests {
         assert!(stars::read(&a.root).unwrap().is_empty(), "tried again, not refused");
     }
 
+    /// A question saved in the project holds its queue also while its conversation is still being
+    /// read, when the feed can't show it yet.
+    #[test]
+    fn a_question_on_disk_holds_the_queue_before_the_conversation_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = ready_with_queued(d.path(), "Alpha", &["Add a dark theme"]);
+        let mut app = app_with_runs(&rebuild::StandIns::new());
+        app.open_workspace(ws.clone());
         settle_conversation(&mut app);
         let question = craft_anything_engine::inbox::Request {
             id: "q1".into(),

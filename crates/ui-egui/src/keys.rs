@@ -83,7 +83,7 @@ pub struct Live {
     /// The sidebar's first control on the last frame: the open project's row, else New project.
     pub sidebar_first: Option<Id>,
     /// What screen readers were last told, politely: a pane reached, a shortcut waiting or cancelled.
-    pub(crate) said: Option<String>,
+    pub(crate) said: Said,
     /// The find bar over the conversation, while it's open (`crate::find`).
     pub find: Option<crate::find::Find>,
 }
@@ -93,9 +93,38 @@ pub fn region(app: &mut CraftApp, region: Region, rect: Rect) {
     app.state.keys.drawn.push((region, rect));
 }
 
+/// Whether `rect` is in `region` as it was on the last frame. Call after the frame before's are
+/// drawn and before this one's.
+pub(crate) fn is_in(app: &CraftApp, region: Region, rect: Rect) -> bool {
+    app.state.keys.drawn.iter().any(|(r, at)| *r == region && at.contains_rect(rect))
+}
+
+/// Words said through a live region. The same words said twice are heard twice: a screen reader
+/// is told of a live node that changed or was added, so each time is a node of its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Said {
+    pub(crate) words: Option<String>,
+    times: u64,
+}
+
+impl Said {
+    pub(crate) fn say(&mut self, words: String) {
+        self.words = Some(words);
+        self.times += 1;
+    }
+
+    /// The live region itself, at `rect`, once something was said. Draw it on every frame.
+    pub(crate) fn node(&self, ui: &Ui, rect: Rect, id: Id) {
+        let Some(words) = &self.words else { return };
+        let node = ui.interact(rect, id.with(self.times), egui::Sense::hover());
+        node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
+        ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
+    }
+}
+
 /// Says `words` through the keyboard's live region.
 pub(crate) fn say(app: &mut CraftApp, words: String) {
-    app.state.keys.said = Some(words);
+    app.state.keys.said.say(words);
 }
 
 // ---- reading the frame's keys (pure, tested) -----------------------------------------------------
@@ -457,13 +486,11 @@ pub fn keycaps_widget(ui: &mut Ui, k: Shortcut) -> egui::Response {
 /// palette, so the hint is over it.
 pub fn overlay(app: &CraftApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
-    if let Some(said) = &app.state.keys.said {
+    if app.state.keys.said.words.is_some() {
         egui::Area::new(Id::unique("keys-said")).order(egui::Order::Background).fixed_pos(Pos2::ZERO).interactable(false).show(ctx, |ui| {
             // A point of room: an area with nothing in it isn't shown, nor read.
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(1.0), egui::Sense::hover());
-            let node = ui.interact(rect, Id::unique("keys-said-node"), egui::Sense::hover());
-            node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said));
-            ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
+            app.state.keys.said.node(ui, rect, Id::unique("keys-said-node"));
         });
     }
     // With the palette open the wait is shown in it (`chord_body`); here only when the palette's
