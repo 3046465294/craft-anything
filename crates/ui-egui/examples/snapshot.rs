@@ -1516,13 +1516,13 @@ fn outline_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn 
         ("zz-message-actions-smallest", 760.0, 520.0, Mode::Beginner, SideTab::Overview, true, Do::Point("Keep the tags"), 1.0),
         ("zz-message-actions-200", 760.0, 520.0, Mode::Beginner, SideTab::Overview, true, Do::Point("Keep the tags"), 2.0),
         ("zz-message-actions-builder-200", 760.0, 520.0, Mode::Beginner, SideTab::Overview, true, Do::Point("Tags keep"), 2.0),
-        ("zz-starred", w, h, Mode::Beginner, SideTab::Starred, true, Do::Nothing, 1.0),
-        ("zz-starred-advanced", w, h, Mode::Experienced, SideTab::Starred, true, Do::Nothing, 1.0),
-        ("zz-starred-smallest", 760.0, 520.0, Mode::Experienced, SideTab::Starred, true, Do::Nothing, 1.0),
-        ("zz-starred-200", 760.0, 520.0, Mode::Experienced, SideTab::Starred, true, Do::Nothing, 2.0),
-        ("zz-starred-empty", w, h, Mode::Beginner, SideTab::Starred, false, Do::Nothing, 1.0),
-        ("zz-message-window", w, h, Mode::Beginner, SideTab::Starred, true, Do::Window, 1.0),
-        ("zz-message-window-200", 760.0, 520.0, Mode::Beginner, SideTab::Starred, true, Do::Window, 2.0),
+        ("zz-starred", w, h, Mode::Beginner, SideTab::Saved, true, Do::Nothing, 1.0),
+        ("zz-starred-advanced", w, h, Mode::Experienced, SideTab::Saved, true, Do::Nothing, 1.0),
+        ("zz-starred-smallest", 760.0, 520.0, Mode::Experienced, SideTab::Saved, true, Do::Nothing, 1.0),
+        ("zz-starred-200", 760.0, 520.0, Mode::Experienced, SideTab::Saved, true, Do::Nothing, 2.0),
+        ("zz-starred-empty", w, h, Mode::Beginner, SideTab::Saved, false, Do::Nothing, 1.0),
+        ("zz-message-window", w, h, Mode::Beginner, SideTab::Saved, true, Do::Window, 1.0),
+        ("zz-message-window-200", 760.0, 520.0, Mode::Beginner, SideTab::Saved, true, Do::Window, 2.0),
     ] {
         if !want(name) {
             continue;
@@ -1556,7 +1556,7 @@ fn outline_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn 
                 harness.ctx.set_zoom_factor(zoom);
                 settle(harness);
             }
-            if tab == SideTab::Starred && !craft_anything_ui_egui::panes::is_open(harness.state(), craft_anything_ui_egui::panes::Pane::Side) {
+            if tab == SideTab::Saved && !craft_anything_ui_egui::panes::is_open(harness.state(), craft_anything_ui_egui::panes::Pane::Side) {
                 craft_anything_ui_egui::panes::set_open(harness.state_mut(), craft_anything_ui_egui::panes::Pane::Side, true);
                 settle(harness);
             }
@@ -1591,6 +1591,114 @@ fn outline_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn 
                     settle(harness);
                 }
             }
+        });
+    }
+    // Selecting three messages that aren't next to each other, the name asked for to save them, and
+    // the saved selections: in the side panel, in a window of their own, and ticked again.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Pick {
+        Tick,
+        Name,
+        Tab,
+        Open,
+        Show,
+    }
+    for (name, width, height, mode, act, zoom) in [
+        ("zz-selecting", w, h, Mode::Beginner, Pick::Tick, 1.0),
+        ("zz-selecting-advanced", w, h, Mode::Experienced, Pick::Tick, 1.0),
+        ("zz-selecting-smallest", 760.0, 520.0, Mode::Beginner, Pick::Tick, 1.0),
+        ("zz-selecting-200", 760.0, 520.0, Mode::Beginner, Pick::Tick, 2.0),
+        ("zz-selecting-name", w, h, Mode::Beginner, Pick::Name, 1.0),
+        ("zz-selecting-name-200", 760.0, 520.0, Mode::Beginner, Pick::Name, 2.0),
+        ("zz-selections", w, h, Mode::Beginner, Pick::Tab, 1.0),
+        ("zz-selections-smallest", 760.0, 520.0, Mode::Experienced, Pick::Tab, 1.0),
+        ("zz-selections-200", 760.0, 520.0, Mode::Experienced, Pick::Tab, 2.0),
+        ("zz-selection-window", w, h, Mode::Beginner, Pick::Open, 1.0),
+        ("zz-selection-window-200", 760.0, 520.0, Mode::Beginner, Pick::Open, 2.0),
+        ("zz-selection-shown", w, h, Mode::Beginner, Pick::Show, 1.0),
+    ] {
+        if !want(name) {
+            continue;
+        }
+        let Some(ws) = project(name) else { continue };
+        let mut f = craft_anything_engine::feed::load_for_write(&ws);
+        f.push(FeedItem::User(UserItem::Text(long.into())));
+        f.push(FeedItem::Agent { text: reply.into(), streaming: false });
+        f.push(FeedItem::User(UserItem::Text("Try again".into())));
+        if craft_anything_engine::feed::save(&ws.root, &mut f).is_err() {
+            continue;
+        }
+        let messages: Vec<u64> = craft_anything_engine::feed::load(&ws)
+            .entries()
+            .filter(|e| matches!(e.item, FeedItem::User(_) | FeedItem::Agent { .. }))
+            .filter_map(|e| e.id.number())
+            .collect();
+        if !matches!(act, Pick::Tick | Pick::Name) {
+            use craft_anything_engine::workspace::{follow_ups::AddedBy, selections};
+            let picked = |at: &[usize]| at.iter().filter_map(|i| messages.get(*i).copied()).collect::<Vec<_>>();
+            for (words, at, by) in [
+                ("What the first version does", &[0, 1][..], AddedBy::Agent),
+                ("How the tags are meant to work, and what the builder said about trying them", &[2, 4, 5][..], AddedBy::Person),
+                ("Tags", &[0, 3, 5][..], AddedBy::Person),
+            ] {
+                let _ = selections::save(&ws, words, &picked(at), by);
+            }
+        }
+        let make = app(ws, mode, None);
+        let make = move || {
+            let mut a = make();
+            a.state.side_tab = SideTab::Saved;
+            a
+        };
+        render_then(out, name, width, height, scale, make, move |harness| {
+            use egui::accesskit::Role;
+            settle(harness);
+            if zoom != 1.0 {
+                harness.ctx.set_zoom_factor(zoom);
+                settle(harness);
+            }
+            if act == Pick::Tick || act == Pick::Name {
+                // The third message's button, then the checkboxes of the last two but one.
+                if let Some(button) = harness.query_all_by_role_and_label(Role::Button, "Select this message").nth(2) {
+                    button.focus();
+                }
+                harness.step();
+                harness.key_press(egui::Key::Enter);
+                settle(harness);
+                for nth in [4, 6] {
+                    let named = |l: String| l.starts_with("Select: ");
+                    if let Some(tick) = harness.query_all_by(|n| n.role() == Role::CheckBox && n.label().is_some_and(named)).nth(nth) {
+                        tick.focus();
+                    }
+                    harness.step();
+                    harness.key_press(egui::Key::Space);
+                    settle(harness);
+                }
+                harness.ctx.memory_mut(|m| m.stop_text_input());
+                if act == Pick::Name
+                    && let Some(save) = harness.query_by_role_and_label(Role::Button, "Save selection…")
+                {
+                    save.click();
+                }
+                settle(harness);
+                return;
+            }
+            if !craft_anything_ui_egui::panes::is_open(harness.state(), craft_anything_ui_egui::panes::Pane::Side) {
+                craft_anything_ui_egui::panes::set_open(harness.state_mut(), craft_anything_ui_egui::panes::Pane::Side, true);
+                settle(harness);
+            }
+            let press = match act {
+                Pick::Open => harness.query_by(|n| n.role() == Role::ListItem && n.label().is_some_and(|l| l.starts_with("Tags, "))),
+                Pick::Show => harness.query_all_by_role_and_label(Role::Button, "Show in the conversation, to change it").next(),
+                _ => None,
+            };
+            if let Some(press) = press {
+                press.focus();
+                harness.step();
+                harness.key_press(egui::Key::Enter);
+            }
+            settle(harness);
+            settle(harness);
         });
     }
 }

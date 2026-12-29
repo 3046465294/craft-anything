@@ -566,8 +566,59 @@ Star removed.
 It wasn't starred.
 Its star wasn't removed.
 Stars couldn't be read:
-Show the starred messages
+Show starred messages and selections
 Starred messages
+List a project's saved selections
+Show a saved selection
+Save a selection of messages
+Change a saved selection
+Remove a saved selection
+Select messages
+Select: {what}
+Shift+click selects every message up to this one
+Selecting messages: {n} selected
+Stopped selecting messages.
+{n} selected
+from {name}
+A selection holds at most {n} messages, so these weren't added.
+Select messages first: point at one and press Select this message, or use the command Select messages.
+The conversation is still being read. Try again in a moment.
+Save or cancel the messages you're selecting first.
+The selected messages are already being saved.
+Save the selected messages…
+Copy the selected messages
+Open the selection in its own window
+Save selection
+Selection name
+Save as new
+Update
+The name is too long: {n} characters of at most {most}.
+Selections
+Selections couldn't be read:
+None saved yet. Point at a message and press Select this message, or press {keys}; tick the messages you want, then save them under a name to open again here.
+1 message
+{n} messages
+{name}, {what}
+{n} no longer in the conversation
+Its messages are no longer in the conversation.
+saved by an AI
+Rename the selection
+Remove the selection
+Only the selection goes; its messages stay in the conversation. This can't be undone.
+Saved {name}. It's in the side panel, under Saved.
+Updated {name}.
+Renamed to {name}.
+Selection removed.
+The selection wasn't saved.
+The selection wasn't changed.
+The selection wasn't removed.
+Selected messages
+Messages
+{what} copied.
+1 message not in this selection
+{n} messages not in this selection
+This selection was removed.
+{project} isn't open. Open it to see these messages here again.
 No starred messages yet.
 Point at a message in the conversation and press its star, or move the keyboard to it and press {keys}. It is listed here, to find it again.
 Copy this message

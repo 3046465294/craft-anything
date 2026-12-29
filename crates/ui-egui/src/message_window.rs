@@ -1,36 +1,53 @@
-//! A message of a project's conversation in a window of its own (R2.14), so it stays in view while
-//! the conversation goes on: the whole message as the feed shows it, with Copy and Star. Several
-//! can be open; opening a message again brings its window to the front.
+//! Messages of a project's conversation in a window of their own (R2.14), so they stay in view while
+//! the conversation goes on: one message, with Copy and Star, or several, selected
+//! (`crate::selecting`) or saved as a selection (`crate::selections`), in the conversation's order
+//! with a line where others were left out between two. Several windows can be open; opening the
+//! same thing again brings its window to the front.
 //!
-//! The window keeps no copy of the words: it shows the message from the open project's
-//! conversation each time it is drawn, and says so when that project isn't open or the message is
-//! gone. It is closed with its own close button or Esc. Where the system has no windows for it, it
-//! is drawn inside the app's, as a build's activity is (`crate::activity_box`).
+//! A window keeps no copy of the words: it shows the messages from the open project's conversation
+//! each time it is drawn, and says so when that project isn't open or messages are gone; a saved
+//! selection's window follows its changes. It is closed with its own close button or Esc. Where the
+//! system has no windows for it, it is drawn inside the app's, as a build's activity is
+//! (`crate::activity_box`).
 
 use crate::i18n::{tr, trf};
-use crate::state::FeedItem;
+use crate::state::{Feed, FeedItem, Screen};
 use crate::theme::{self, ControlSize, Tokens};
 use crate::widgets::NamedScroll as _;
-use crate::{CraftApp, chat, feed_view, icons, message_actions, stars};
+use crate::{CraftApp, chat, feed_view, icons, message_actions, selections, stars};
 use craft_anything_ai::rebuild::feed::FeedId;
 use craft_anything_engine::workspace::Workspace;
-use egui::{Id, Key, Modifiers, RichText, Sense, Ui, Vec2, ViewportCommand, vec2};
+use craft_anything_engine::workspace::selections::Selection;
+use egui::{Id, Key, Modifiers, Rect, RichText, Sense, Ui, Vec2, ViewportCommand, vec2};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const SIZE: Vec2 = vec2(560.0, 420.0);
 const SMALLEST: Vec2 = vec2(280.0, 160.0);
 /// What stays in view of the app's window around one drawn inside it, its title included.
 const AROUND: Vec2 = vec2(48.0, 96.0);
 
-/// A message with a window of its own.
+/// What a window shows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Of {
+    /// One message, by its id in the conversation.
+    Message(FeedId),
+    /// The saved selection with this id, as it is now.
+    Saved(u32),
+    /// Messages selected and not saved, by their numbers.
+    Messages(Vec<u64>),
+}
+
+/// One or more messages with a window of their own.
 #[derive(Clone, Debug)]
 pub struct MessageWindow {
-    /// Its project's folder and its id in the conversation.
+    /// Their project's folder, and which they are.
     pub root: PathBuf,
-    pub id: FeedId,
-    /// Its project's name, and the window's title (who said it and that name), as last known:
-    /// they are needed also while the project isn't open.
+    pub of: Of,
+    /// Their project's name, and the window's title (who said it, or the selection's name, and
+    /// that name), as last known: they are needed also while the project isn't open.
     project: String,
     title: String,
     /// To be brought to the front, and given the keyboard, when it is next drawn.
@@ -39,11 +56,14 @@ pub struct MessageWindow {
     embedded: bool,
     /// What had the keyboard when it was opened, which gets it back from one inside the app's.
     from: Option<Id>,
+    /// How tall each message was last drawn, at that width and length, to pass over the ones out
+    /// of view.
+    heights: HashMap<u64, ([u32; 2], usize, f32)>,
 }
 
 impl MessageWindow {
     fn part(&self, part: &str) -> Id {
-        Id::unique(("message-window", &self.root, &self.id, part))
+        Id::unique(("message-window", &self.root, &self.of, part))
     }
 
     /// The keyboard goes back to what had it, from a window inside the app's. The system moves it
@@ -67,21 +87,50 @@ pub fn open(app: &mut CraftApp, ctx: &egui::Context, id: &FeedId) {
 /// [`open`] for a saved message of `ws`'s conversation, while the feed that draws it has the
 /// conversation.
 pub(crate) fn open_from(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, id: &FeedId) {
-    let (root, project) = (ws.root.clone(), ws.manifest.name.clone());
+    show(app, ctx, ws, Of::Message(id.clone()));
+}
+
+/// Open the open project's saved selection `id` in its own window.
+pub(crate) fn open_saved(app: &mut CraftApp, ctx: &egui::Context, id: u32) {
+    if let Some(ws) = app.workspace.clone() {
+        show(app, ctx, &ws, Of::Saved(id));
+    }
+}
+
+/// Open these messages of the open project, by number and in order, together in one window.
+pub(crate) fn open_messages(app: &mut CraftApp, ctx: &egui::Context, messages: Vec<u64>) {
+    if let Some(ws) = app.workspace.clone() {
+        show(app, ctx, &ws, Of::Messages(messages));
+    }
+}
+
+fn show(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, of: Of) {
+    // Named from the start, also when there is nothing to show in it yet.
+    let name = match &of {
+        Of::Message(_) => None,
+        Of::Saved(id) => Some(selections::find(app, &ws.root, *id).map_or_else(|| tr("Selected messages"), |s| s.name)),
+        Of::Messages(_) => Some(tr("Selected messages")),
+    };
     // Last is on top, and the first that Esc closes.
-    let window = match app.message_windows.iter().position(|w| w.root == root && w.id == *id) {
+    let window = match app.message_windows.iter().position(|w| w.root == ws.root && w.of == of) {
         Some(i) => MessageWindow { front: true, ..app.message_windows.remove(i) },
         None => MessageWindow {
-            root,
-            id: id.clone(),
-            project,
-            title: String::new(),
+            root: ws.root.clone(),
+            of,
+            project: ws.manifest.name.clone(),
+            title: name.map_or_else(|| ws.manifest.name.clone(), |name| titled(&name, &ws.manifest.name)),
             front: true,
             embedded: ctx.embed_viewports(),
             from: ctx.memory(|m| m.focused()),
+            heights: HashMap::new(),
         },
     };
     app.message_windows.push(window);
+}
+
+/// A window's title: whose words, or the selection's name, and the project's.
+fn titled(name: &str, project: &str) -> String {
+    format!("{name} · {project}")
 }
 
 /// Close the top message window drawn inside the app's own, for Esc there. False when there is
@@ -92,13 +141,42 @@ pub(crate) fn close_top(app: &mut CraftApp, ctx: &egui::Context) -> bool {
     true
 }
 
-/// The message a window shows this frame.
-struct Shown<'a> {
+/// A message a window shows this frame.
+struct Said<'a> {
+    id: FeedId,
     item: &'a FeedItem,
     words: Cow<'a, str>,
     who: feed_view::Mark,
     at_ms: Option<u64>,
-    starred: bool,
+    /// How many messages were left out between it and the one before it.
+    skipped: usize,
+}
+
+fn said<'a>(id: FeedId, item: &'a FeedItem, at_ms: Option<u64>, skipped: usize, builder: &str, t: &Tokens) -> Option<Said<'a>> {
+    let words = message_actions::words(item)?;
+    let who = feed_view::mark(feed_view::speaker_of(item, builder)?, t);
+    Some(Said { id, item, words, who, at_ms, skipped })
+}
+
+/// What a window shows this frame.
+enum Shown<'a> {
+    /// One message, and whether it is starred.
+    One(Said<'a>, bool),
+    /// A selection's name and messages, and how many of them are gone.
+    Many(String, Vec<Said<'a>>, usize),
+    /// Nothing, and why.
+    Nothing(String),
+}
+
+impl Shown<'_> {
+    /// How many buttons its head has, Close aside.
+    fn buttons(&self) -> usize {
+        match self {
+            Shown::One(..) => 2,
+            Shown::Many(_, said, _) => usize::from(!said.is_empty()),
+            Shown::Nothing(_) => 0,
+        }
+    }
 }
 
 /// What was pressed in a window this frame.
@@ -106,6 +184,19 @@ struct Shown<'a> {
 struct Pressed {
     close: bool,
     star: Option<bool>,
+    /// Go to this message in the conversation.
+    go_to: Option<FeedId>,
+}
+
+/// The messages of `feed` whose numbers are `wanted`, as a window shows them.
+fn many<'a>(feed: &'a Feed, wanted: &[u64], name: String, builder: &str, t: &Tokens) -> Shown<'a> {
+    let wanted: HashSet<u64> = wanted.iter().copied().collect();
+    let here: Vec<Said<'a>> = craft_anything_engine::workspace::selections::parts(feed, &wanted)
+        .into_iter()
+        .filter_map(|p| said(p.entry.id, p.entry.item, p.entry.at_ms, p.skipped, builder, t))
+        .collect();
+    let gone = wanted.len() - here.len();
+    Shown::Many(name, here, gone)
 }
 
 /// Draw every message's window that is open.
@@ -114,33 +205,39 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
         return;
     }
     let mut open = std::mem::take(&mut app.message_windows);
-    let project = app.workspace.as_ref().map(|w| (w.root.clone(), w.manifest.name.clone(), w.manifest.builder.clone()));
-    let builder = project.as_ref().and_then(|(_, _, b)| app.resolve_builder(b.as_deref())).unwrap_or_else(|| tr("The builder"));
-    let starred = match &project {
-        Some((root, ..)) if open.iter().any(|w| w.root == *root) => stars::of(app, root),
-        _ => Default::default(),
-    };
+    let project = app.workspace.clone();
+    let builder = project.as_ref().map(|ws| selections::builder_name(app, ws)).unwrap_or_default();
+    let ours = |w: &MessageWindow| project.as_ref().is_some_and(|ws| ws.root == w.root);
+    let (mut starred, mut saved) = (HashSet::new(), Ok(Arc::default()));
+    if let Some(ws) = project.as_ref().filter(|_| open.iter().any(ours)) {
+        starred = stars::of(app, &ws.root);
+        saved = selections::of(app, &ws.root);
+    }
     let t = Tokens::get(ctx);
-    let mut changes = Vec::new();
+    let (mut changes, mut go_to) = (Vec::new(), None);
     open.retain_mut(|w| {
-        let feed = &app.state.feed;
-        let index = project.as_ref().filter(|(root, ..)| *root == w.root).and_then(|_| feed.position(&w.id));
-        let message = index.and_then(|i| {
-            let item = feed.get(i)?;
-            Some(Shown {
-                item,
-                words: message_actions::words(item)?,
-                who: feed_view::mark(feed_view::speaker_of(item, &builder)?, &t),
-                at_ms: feed.at_ms(i),
-                starred: w.id.number().is_some_and(|n| starred.contains(&n)),
-            })
-        });
-        if let (Some(m), Some((_, name, _))) = (&message, &project) {
-            w.project.clone_from(name);
-            w.title = format!("{} · {name}", m.who.name);
+        let shown = match project.as_ref().filter(|ws| ws.root == w.root) {
+            Some(ws) => {
+                w.project.clone_from(&ws.manifest.name);
+                content(app, w, &starred, &saved, &builder, &t)
+            }
+            None => Shown::Nothing(match w.of {
+                Of::Message(_) => trf("{project} isn't open. Open it to see this message here again.", &[("project", &w.project)]),
+                _ => trf("{project} isn't open. Open it to see these messages here again.", &[("project", &w.project)]),
+            }),
+        };
+        match &shown {
+            Shown::One(m, _) => w.title = titled(&m.who.name, &w.project),
+            Shown::Many(name, ..) => w.title = titled(name, &w.project),
+            Shown::Nothing(_) => {}
         }
-        let pressed = window(app, ctx, w, message.as_ref());
-        changes.extend(pressed.star.map(|star| (w.id.clone(), star)));
+        let pressed = window(app, ctx, w, &shown);
+        if let (Of::Message(id), Some(star)) = (&w.of, pressed.star) {
+            changes.push((id.clone(), star));
+        }
+        if let Some(id) = pressed.go_to {
+            go_to = Some((w.root.clone(), id, w.embedded));
+        }
         if pressed.close {
             w.give_back(ctx);
         }
@@ -150,9 +247,55 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
     for (id, star) in changes {
         app.set_star(&id, star);
     }
+    if let Some((root, id, embedded)) = go_to {
+        app.state.screen = Screen::Project;
+        crate::outline::go_to(app, &root, id);
+        if !embedded {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
 }
 
-fn window(app: &CraftApp, ctx: &egui::Context, w: &mut MessageWindow, message: Option<&Shown<'_>>) -> Pressed {
+/// What the window `w` of the open project shows.
+fn content<'a>(
+    app: &'a CraftApp,
+    w: &MessageWindow,
+    starred: &HashSet<u64>,
+    saved: &Result<Arc<Vec<Selection>>, String>,
+    builder: &str,
+    t: &Tokens,
+) -> Shown<'a> {
+    let feed = &app.state.feed;
+    // While the conversation is read again, the one read before is still here: only what isn't in it
+    // waits. A window emptied meanwhile would lose its place.
+    let reading = crate::project::reading_conversation(app, &w.root);
+    let shown = match &w.of {
+        Of::Message(id) => {
+            let message = feed.position(id).and_then(|i| said(id.clone(), feed.get(i)?, feed.at_ms(i), 0, builder, t));
+            match message {
+                Some(m) => Shown::One(m, id.number().is_some_and(|n| starred.contains(&n))),
+                None if reading => Shown::Nothing(tr("Reading the conversation")),
+                None => Shown::Nothing(tr("This message is no longer in the conversation.")),
+            }
+        }
+        Of::Messages(numbers) => many(feed, numbers, tr("Selected messages"), builder, t),
+        Of::Saved(id) => match saved {
+            Ok(list) => match list.iter().find(|s| s.id == *id) {
+                Some(s) => many(feed, &s.messages, s.name.clone(), builder, t),
+                None => Shown::Nothing(tr("This selection was removed.")),
+            },
+            Err(why) => Shown::Nothing(format!("{} {why}", tr("Selections couldn't be read:"))),
+        },
+    };
+    match shown {
+        Shown::Many(_, said, gone) if reading && said.is_empty() && gone > 0 => Shown::Nothing(tr("Reading the conversation")),
+        shown => shown,
+    }
+}
+
+fn window(app: &CraftApp, ctx: &egui::Context, w: &mut MessageWindow, shown: &Shown<'_>) -> Pressed {
     let mut size = SIZE;
     if w.embedded {
         size = size.min((ctx.content_rect().size() - AROUND).max(SMALLEST));
@@ -171,28 +314,20 @@ fn window(app: &CraftApp, ctx: &egui::Context, w: &mut MessageWindow, message: O
         } else if front {
             ui.ctx().move_to_top(ui.layer_id());
             // The first of its buttons there will be.
-            let first = w.part(if message.is_some() { "copy the words" } else { "close" });
+            let first = w.part(if shown.buttons() > 0 { "copy the words" } else { "close" });
             ui.memory_mut(|m| m.request_focus(first));
         }
         let t = Tokens::get(ui.ctx());
         // Inside the app's window the frame and the title are egui's.
         let frame = if w.embedded { egui::Frame::new() } else { egui::Frame::new().fill(t.canvas).inner_margin(theme::pad::PANEL) };
         frame.show(ui, |ui| {
-            head(ui, w, message, &mut pressed);
+            head(ui, w, shown, &mut pressed);
             ui.add_space(theme::space::SM);
-            egui::ScrollArea::vertical().named(tr("Message")).id_salt("message").auto_shrink([false, false]).show(ui, |ui| match message {
-                Some(m) if matches!(m.item, FeedItem::User(_)) => {
-                    ui.add(egui::Label::new(RichText::new(&*m.words).color(t.text)).wrap());
-                }
-                Some(m) => chat::rich_text(ui, &m.words, app.beginner()),
-                None => {
-                    let why = if app.workspace.as_ref().is_none_or(|ws| ws.root != w.root) {
-                        trf("{project} isn't open. Open it to see this message here again.", &[("project", &w.project)])
-                    } else if crate::project::reading_conversation(app, &w.root) {
-                        tr("Reading the conversation")
-                    } else {
-                        tr("This message is no longer in the conversation.")
-                    };
+            let name = tr(if matches!(shown, Shown::Many(..)) { "Messages" } else { "Message" });
+            egui::ScrollArea::vertical().named(name).id_salt("message").auto_shrink([false, false]).show(ui, |ui| match shown {
+                Shown::One(m, _) => words(ui, m, app.beginner()),
+                Shown::Many(_, said, gone) => list(ui, w, said, *gone, app.beginner(), &mut pressed),
+                Shown::Nothing(why) => {
                     ui.add(egui::Label::new(RichText::new(why).color(t.text_dim)).wrap());
                 }
             });
@@ -201,41 +336,218 @@ fn window(app: &CraftApp, ctx: &egui::Context, w: &mut MessageWindow, message: O
     })
 }
 
-/// Who said it and when, and at the other end Copy, Star and, inside the app's window, Close.
-fn head(ui: &mut Ui, w: &MessageWindow, message: Option<&Shown<'_>>, pressed: &mut Pressed) {
+fn words(ui: &mut Ui, m: &Said<'_>, glossary: bool) {
+    if matches!(m.item, FeedItem::User(_)) {
+        ui.add(egui::Label::new(RichText::new(&*m.words).color(Tokens::get(ui.ctx()).text)).wrap());
+    } else {
+        chat::rich_text(ui, &m.words, glossary);
+    }
+}
+
+/// Who said a message and when, cut short to `most` points.
+fn speaker(ui: &mut Ui, m: &Said<'_>, most: f32) {
     let t = Tokens::get(ui.ctx());
+    icons::show(ui, m.who.icon, theme::icon::MD, m.who.tint);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&m.who.name, 0.0, egui::TextFormat { font_id: theme::medium(theme::LABEL), color: t.text, ..Default::default() });
+    if let Some(at) = m.at_ms {
+        let font_id = egui::FontId::proportional(theme::CAPTION);
+        job.append(&crate::make::ago(at), theme::space::SM, egui::TextFormat { font_id, color: t.text_dim, ..Default::default() });
+    }
+    job.wrap = egui::text::TextWrapping::truncate_at_width((most - theme::icon::MD - 2.0 * theme::space::XS).max(1.0));
+    let name = ui.fonts_mut(|f| f.layout_job(job));
+    ui.add(egui::Label::new(name).selectable(false));
+}
+
+/// A row `buttons` small buttons wide at its end, with what `lead` draws before them. Returns
+/// where the buttons go.
+fn row_with_buttons(ui: &mut Ui, buttons: usize, lead: impl FnOnce(&mut Ui, f32)) -> Vec<Rect> {
     let side = ControlSize::Small.height();
     ui.horizontal(|ui| {
         ui.set_min_height(side);
         ui.spacing_mut().item_spacing.x = theme::space::XS;
-        let buttons = usize::from(w.embedded) + if message.is_some() { 2 } else { 0 };
-        let most = (ui.available_width() - buttons as f32 * (side + theme::space::XS)).max(1.0);
-        if let Some(m) = message {
-            icons::show(ui, m.who.icon, theme::icon::MD, m.who.tint);
+        let room = buttons as f32 * (side + theme::space::XS);
+        lead(ui, (ui.available_width() - room).max(1.0));
+        ui.add_space((ui.available_width() - room).max(0.0));
+        (0..buttons).map(|_| ui.allocate_exact_size(Vec2::splat(side), Sense::hover()).0).collect()
+    })
+    .inner
+}
+
+/// Who said it and when, or the selection's name, and at the other end Copy, Star for one message
+/// and, inside the app's window, Close.
+fn head(ui: &mut Ui, w: &MessageWindow, shown: &Shown<'_>, pressed: &mut Pressed) {
+    let t = Tokens::get(ui.ctx());
+    let buttons = shown.buttons();
+    let places = row_with_buttons(ui, buttons + usize::from(w.embedded), |ui, most| match shown {
+        Shown::One(m, _) => speaker(ui, m, most),
+        Shown::Many(name, said, _) => {
             let mut job = egui::text::LayoutJob::default();
-            job.append(&m.who.name, 0.0, egui::TextFormat { font_id: theme::medium(theme::LABEL), color: t.text, ..Default::default() });
-            if let Some(at) = m.at_ms {
-                let font_id = egui::FontId::proportional(theme::CAPTION);
-                job.append(&crate::make::ago(at), theme::space::SM, egui::TextFormat { font_id, color: t.text_dim, ..Default::default() });
-            }
-            job.wrap = egui::text::TextWrapping::truncate_at_width((most - theme::icon::MD - 2.0 * theme::space::XS).max(1.0));
+            job.append(name, 0.0, egui::TextFormat { font_id: theme::semibold(theme::BODY), color: t.text, ..Default::default() });
+            let font_id = egui::FontId::proportional(theme::CAPTION);
+            job.append(&selections::messages_words(said.len()), theme::space::SM, egui::TextFormat { font_id, color: t.text_dim, ..Default::default() });
+            job.wrap = egui::text::TextWrapping::truncate_at_width(most);
             let name = ui.fonts_mut(|f| f.layout_job(job));
             ui.add(egui::Label::new(name).selectable(false));
         }
-        ui.add_space((ui.available_width() - buttons as f32 * (side + theme::space::XS)).max(0.0));
-        let mut place = || ui.allocate_exact_size(Vec2::splat(side), Sense::hover()).0;
-        let copy_and_star = message.map(|m| (m, place(), place()));
-        let close = w.embedded.then(&mut place);
-        if let Some((m, copy, star)) = copy_and_star {
-            if icons::button_at(ui, copy, w.part("copy the words"), icons::Meaning::Copy.icon(), "Copy the message").clicked() {
+        Shown::Nothing(_) => {}
+    });
+    let copy = w.part("copy the words");
+    match (shown, places.as_slice()) {
+        (Shown::One(m, starred), [at, star, ..]) => {
+            if icons::button_at(ui, *at, copy, icons::Meaning::Copy.icon(), "Copy the message").clicked() {
                 ui.ctx().copy_text(m.words.to_string());
             }
-            if stars::toggle(ui, star, w.part("star"), m.starred).clicked() {
-                pressed.star = Some(!m.starred);
+            if stars::toggle(ui, *star, w.part("star"), *starred).clicked() {
+                pressed.star = Some(!starred);
             }
         }
-        if let Some(at) = close {
-            pressed.close |= icons::button_at(ui, at, w.part("close"), icons::Meaning::Close.icon(), "Close this window").clicked();
+        (Shown::Many(_, said, _), [at, ..])
+            if buttons > 0 && icons::button_at(ui, *at, copy, icons::Meaning::Copy.icon(), "Copy every message here").clicked() =>
+        {
+            let all: Vec<String> = said.iter().map(|m| format!("{}:\n{}", m.who.name, m.words)).collect();
+            ui.ctx().copy_text(all.join("\n\n"));
         }
-    });
+        _ => {}
+    }
+    if let Some(at) = places.get(buttons) {
+        pressed.close |= icons::button_at(ui, *at, w.part("close"), icons::Meaning::Close.icon(), "Close this window").clicked();
+    }
+}
+
+/// A selection's messages, each under who said it and when, with Copy and Show in the
+/// conversation, and a line between two where messages were left out.
+fn list(ui: &mut Ui, w: &mut MessageWindow, said: &[Said<'_>], gone: usize, glossary: bool, pressed: &mut Pressed) {
+    let t = Tokens::get(ui.ctx());
+    if gone > 0 {
+        let why = if said.is_empty() {
+            tr("Its messages are no longer in the conversation.")
+        } else {
+            trf("{n} no longer in the conversation", &[("n", &gone.to_string())])
+        };
+        ui.add(egui::Label::new(RichText::new(why).color(t.text_dim)).wrap());
+        ui.add_space(theme::space::SM);
+    }
+    let whole = crate::project::needs_whole_feed(ui);
+    let width = ui.available_width();
+    let key = [width, ui.ctx().pixels_per_point()].map(f32::to_bits);
+    for (i, m) in said.iter().enumerate() {
+        let Some(n) = m.id.number() else { continue };
+        if m.skipped > 0 {
+            left_out(ui, m.skipped);
+        } else if i > 0 {
+            ui.add_space(theme::space::MD);
+        }
+        // Out of view and drawn like this before: only its room.
+        let known = w.heights.get(&n).filter(|(k, len, _)| !whole && *k == key && *len == m.words.len()).map(|(.., h)| vec2(width, *h));
+        if let Some(size) = known.filter(|size| !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, *size))) {
+            ui.allocate_space(size);
+            continue;
+        }
+        let drawn = ui.push_id(("message", n), |ui| {
+            let places = row_with_buttons(ui, 2, |ui, most| speaker(ui, m, most));
+            if let [copy, show, ..] = places.as_slice() {
+                let id = w.part("message").with(n);
+                if icons::button_at(ui, *copy, id.with("copy its words"), icons::Meaning::Copy.icon(), "Copy the message").clicked() {
+                    ui.ctx().copy_text(m.words.to_string());
+                }
+                if icons::button_at(ui, *show, id.with("show"), icons::Meaning::InPlace.icon(), "Show in the conversation").clicked() {
+                    pressed.go_to = Some(m.id.clone());
+                }
+            }
+            words(ui, m, glossary);
+        });
+        w.heights.insert(n, (key, m.words.len(), drawn.response.rect.height()));
+    }
+}
+
+/// The mark where `n` messages were left out: their number, on a thin line across.
+fn left_out(ui: &mut Ui, n: usize) {
+    let t = Tokens::get(ui.ctx());
+    let words = if n == 1 { tr("1 message not in this selection") } else { trf("{n} messages not in this selection", &[("n", &n.to_string())]) };
+    ui.add_space(theme::space::SM);
+    let galley = egui::WidgetText::from(RichText::new(&words).size(theme::CAPTION).color(t.text_dim));
+    let galley = galley.into_galley(ui, Some(egui::TextWrapMode::Truncate), ui.available_width(), egui::TextStyle::Body);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), Sense::hover());
+    let at = egui::Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+    let line = egui::Stroke::new(1.0, t.separator);
+    for x in [rect.left()..=at.left() - theme::space::SM, at.right() + theme::space::SM..=rect.right()] {
+        if x.start() < x.end() {
+            ui.painter().hline(x, rect.center().y, line);
+        }
+    }
+    ui.painter().galley(at.min, galley, t.text_dim);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
+    ui.add_space(theme::space::SM);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::state::UserItem;
+    use craft_anything_engine::workspace::{TargetRef, selections as saved_selections};
+
+    /// A project with two messages in its saved conversation, and their numbers.
+    pub(crate) fn project() -> (tempfile::TempDir, Workspace, Vec<u64>) {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut feed = craft_anything_engine::feed::load_for_write(&ws);
+        feed.clear();
+        feed.extend(["Make a notes app", "Add tags"].map(|t| FeedItem::User(UserItem::Text(t.into()))));
+        craft_anything_engine::feed::save(&ws.root, &mut feed).unwrap();
+        let n = craft_anything_engine::feed::load(&ws).entries().filter_map(|e| e.id.number()).collect();
+        (d, ws, n)
+    }
+
+    /// The app with `ws` open and its conversation read.
+    pub(crate) fn opened(ws: &Workspace) -> CraftApp {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.open_workspace(ws.clone());
+        let started = std::time::Instant::now();
+        while crate::project::reading_conversation(&app, &ws.root) {
+            assert!(started.elapsed().as_secs() < 10, "the conversation was read");
+            app.take_finished_jobs();
+            app.poll_run();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app
+    }
+
+    /// What the last window opened shows now: how many messages, or why there are none.
+    fn shown(app: &mut CraftApp, ws: &Workspace) -> Result<usize, String> {
+        let saved = selections::of(app, &ws.root);
+        let w = app.message_windows.last().unwrap();
+        match content(app, w, &HashSet::new(), &saved, "The builder", &Tokens::get(&egui::Context::default())) {
+            Shown::One(..) => Ok(1),
+            Shown::Many(_, said, _) => Ok(said.len()),
+            Shown::Nothing(why) => Err(why),
+        }
+    }
+
+    /// A selection's window keeps its messages, and so its place, while the same conversation is
+    /// read again; opened before it was read at all, it says so and has its name already.
+    #[test]
+    fn a_selections_window_keeps_its_messages_while_the_conversation_is_read_again() {
+        let (_d, ws, n) = project();
+        let id = saved_selections::save(&ws, "Kept", &n, Default::default()).unwrap().id;
+        let ctx = egui::Context::default();
+        for of in [Of::Saved(id), Of::Messages(n.clone())] {
+            let mut app = opened(&ws);
+            show(&mut app, &ctx, &ws, of.clone());
+            assert_eq!(shown(&mut app, &ws), Ok(n.len()));
+            app.read_conversation(&ws);
+            assert!(crate::project::reading_conversation(&app, &ws.root));
+            assert_eq!(shown(&mut app, &ws), Ok(n.len()), "{of:?}: while it is read again");
+            // One of its messages was gone before: the others still show.
+            app.state.feed.remove(0);
+            assert_eq!(shown(&mut app, &ws), Ok(n.len() - 1), "{of:?}");
+
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            app.open_workspace(ws.clone());
+            show(&mut app, &ctx, &ws, of.clone());
+            assert_eq!(shown(&mut app, &ws), Err(tr("Reading the conversation")), "{of:?}");
+            let name = if of == Of::Saved(id) { "Kept" } else { "Selected messages" };
+            assert!(app.message_windows[0].title.contains(name), "{of:?}: {}", app.message_windows[0].title);
+        }
+    }
 }

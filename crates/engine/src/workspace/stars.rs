@@ -87,7 +87,7 @@ pub fn list(ws: &Workspace) -> Result<Vec<Star>, ToolError> {
 /// The conversation to check a change against, and whether it is the saved file as written (so
 /// stars missing from it may be dropped). A missing, unreadable or damaged `feed.json` gives the
 /// history rebuilt from the project, whose rows aren't the saved items: nothing is dropped then.
-fn conversation(ws: &Workspace) -> (Feed, bool) {
+pub(super) fn conversation(ws: &Workspace) -> (Feed, bool) {
     let present = std::fs::symlink_metadata(ws.root.join(feed::FEED_FILE)).is_ok();
     let loaded = feed::load_for_write(ws);
     let whole = present && loaded.is_saved_whole();
@@ -97,16 +97,15 @@ fn conversation(ws: &Workspace) -> (Feed, bool) {
 /// Star message `id`. Starring one already starred changes nothing and returns its star. Refused
 /// for an item that isn't a saved message of this conversation, and when [`MAX_STARS`] are starred.
 pub fn add(ws: &Workspace, id: u64) -> Result<Star, ToolError> {
-    let (feed, whole) = conversation(ws);
-    let Some(entry) = feed.entries().find(|e| e.id.number() == Some(id)) else {
-        return Err(ToolError::new(ErrorCode::NotFound, format!("This project's conversation has no saved item {id}."))
-            .with_remediation("Take an id from project_show's conversation; a row not saved yet has a text id and can't be starred."));
-    };
-    if !starrable(entry.item) {
-        return Err(ToolError::invalid(format!("Item {id} isn't a message: only what you or the builder said can be starred."))
-            .with_remediation("Checks, problems, questions and work are found through their own kinds."));
-    }
-    change(&ws.root, whole.then_some(&feed), |saved| {
+    change(ws, |saved, feed| {
+        let Some(entry) = feed.entries().find(|e| e.id.number() == Some(id)) else {
+            return Err(ToolError::new(ErrorCode::NotFound, format!("This project's conversation has no saved item {id}."))
+                .with_remediation("Take an id from project_show's conversation; a row not saved yet has a text id and can't be starred."));
+        };
+        if !starrable(entry.item) {
+            return Err(ToolError::invalid(format!("Item {id} isn't a message: only what you or the builder said can be starred."))
+                .with_remediation("Checks, problems, questions and work are found through their own kinds."));
+        }
         if let Some(star) = saved.items.iter().find(|s| s.id == id) {
             return Ok(star.clone());
         }
@@ -122,8 +121,7 @@ pub fn add(ws: &Workspace, id: u64) -> Result<Star, ToolError> {
 
 /// Take the star off message `id` and return it; `NotFound` when it has none.
 pub fn remove(ws: &Workspace, id: u64) -> Result<Star, ToolError> {
-    let (feed, whole) = conversation(ws);
-    change(&ws.root, whole.then_some(&feed), |saved| {
+    change(ws, |saved, _| {
         let Some(at) = saved.items.iter().position(|s| s.id == id) else {
             return Err(ToolError::new(ErrorCode::NotFound, format!("Message {id} isn't starred in this project."))
                 .with_remediation("List them with project_stars_list."));
@@ -133,21 +131,27 @@ pub fn remove(ws: &Workspace, id: u64) -> Result<Star, ToolError> {
 }
 
 /// Read, change and write the stars under the lock, first dropping those whose message is no
-/// longer in `feed` (when the saved conversation was read whole). A file that can't be read, or
-/// one from a newer Craft Anything, is left as it is and nothing is changed.
-fn change<T>(root: &Path, feed: Option<&Feed>, f: impl FnOnce(&mut Saved) -> Result<T, ToolError>) -> Result<T, ToolError> {
+/// longer in the conversation (when it was read whole). The conversation is read under the lock
+/// too: an older copy would lack a message another process has just added and starred, and its star
+/// would go. A file that can't be read, or one from a newer Craft Anything, is left as it is and
+/// nothing is changed.
+fn change<T>(ws: &Workspace, f: impl FnOnce(&mut Saved, &Feed) -> Result<T, ToolError>) -> Result<T, ToolError> {
+    let root = &ws.root;
     if !root.is_dir() {
         return Err(ToolError::new(ErrorCode::FileError, "The project's folder isn't available, so its stars weren't changed."));
     }
+    #[cfg(test)]
+    before_lock::run();
     let _one_at_a_time = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     let _held = super::hold_lock(root, STARS_LOCK, || {
         ToolError::new(ErrorCode::TimedOut, "Another window is changing this project's stars.").with_remediation("Try again in a moment. Nothing was changed.")
     })?;
     let mut saved = load(root)?.unwrap_or(Saved { version: STARS_VERSION, items: Vec::new() });
-    if let Some(feed) = feed {
-        saved.items = kept(&saved.items, feed);
+    let (feed, whole) = conversation(ws);
+    if whole {
+        saved.items = kept(&saved.items, &feed);
     }
-    let out = f(&mut saved)?;
+    let out = f(&mut saved, &feed)?;
     saved.version = STARS_VERSION;
     let json = serde_json::to_vec_pretty(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
     crate::project::write_atomic(&root.join(STARS_FILE), &json)?;
@@ -186,6 +190,27 @@ fn load(root: &Path) -> Result<Option<Saved>, ToolError> {
 fn unreadable(why: &str) -> ToolError {
     ToolError::invalid(format!("{STARS_FILE} couldn't be read ({why}), so this project's stars aren't known and nothing is saved over them."))
         .with_remediation(format!("Keep a copy of {STARS_FILE} and move it out of the project folder; the stars start again empty."))
+}
+
+/// What a test does just before the next change on its thread takes the lock, as another process
+/// may.
+#[cfg(test)]
+pub(super) mod before_lock {
+    use std::cell::RefCell;
+
+    type Work = Box<dyn FnOnce()>;
+    thread_local!(static WORK: RefCell<Option<Work>> = const { RefCell::new(None) });
+
+    pub fn set(work: impl FnOnce() + 'static) {
+        WORK.with(|w| *w.borrow_mut() = Some(Box::new(work)));
+    }
+
+    pub fn run() {
+        // Taken first: the work may make a change of its own.
+        if let Some(work) = WORK.with(|w| w.borrow_mut().take()) {
+            work();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +291,28 @@ mod tests {
         let mut saved = ids(&read(&ws.root).unwrap());
         saved.sort_unstable();
         assert_eq!(saved, [n[0], n[3]], "the next save leaves it out");
+    }
+
+    /// A message added and starred by another process while a change waits for the lock keeps its
+    /// star, and that change can star it too.
+    #[test]
+    fn a_message_starred_just_before_the_lock_keeps_its_star() {
+        let (_d, ws) = project();
+        let n = numbers(&ws);
+        add(&ws, n[0]).unwrap();
+        let other = ws.clone();
+        let another_process = move || {
+            feed::append(&other, FeedItem::User(UserItem::Text("Add tags".into()))).unwrap();
+            add(&other, *numbers(&other).last().unwrap()).unwrap();
+        };
+        before_lock::set(another_process.clone());
+        remove(&ws, n[0]).unwrap();
+        let new = *numbers(&ws).last().unwrap();
+        assert!(!n.contains(&new), "a message was added");
+        assert_eq!(ids(&read(&ws.root).unwrap()), [new], "removing one leaves the other");
+        before_lock::set(another_process);
+        add(&ws, n[1]).unwrap();
+        assert_eq!(ids(&list(&ws).unwrap()), [n[1], new, *numbers(&ws).last().unwrap()], "and so does adding one");
     }
 
     #[test]

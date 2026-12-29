@@ -1,5 +1,6 @@
-//! A project's side panel (R2.14), in tabs: Overview, Checks and the starred messages
-//! (`crate::stars`), and in Advanced mode the conversation's outline (`crate::outline`).
+//! A project's side panel (R2.14), in tabs: Overview, Checks and what the person kept, the starred
+//! messages (`crate::stars`) and the saved selections (`crate::selections`), and in Advanced mode
+//! the conversation's outline (`crate::outline`).
 //!
 //! **Overview**: the four steps as a stepper with one line on what is happening now, how long this
 //! build has run, and a warning when the builder has said nothing for a while; the likeness, large,
@@ -61,7 +62,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         SideTab::Overview => overview(app, ui, ws),
         SideTab::Checks => checks(app, ui, ws),
         SideTab::Outline => crate::outline::show(app, ui, ws),
-        SideTab::Starred => crate::stars::show(app, ui, ws),
+        SideTab::Saved => crate::selections::tab(app, ui, ws),
     }
     ui.add_space(theme::space::LG);
 }
@@ -79,7 +80,7 @@ pub(crate) fn load_rounds(app: &mut CraftApp, ws: &Workspace) {
 
 /// Every tab, in order, as their keys number them. The outline is Advanced mode's only.
 const TABS: [(SideTab, &str); 4] =
-    [(SideTab::Overview, "gauge"), (SideTab::Checks, "list-checks"), (SideTab::Outline, Meaning::Outline.icon()), (SideTab::Starred, Meaning::Star.icon())];
+    [(SideTab::Overview, "gauge"), (SideTab::Checks, "list-checks"), (SideTab::Outline, Meaning::Outline.icon()), (SideTab::Saved, Meaning::Saved.icon())];
 
 /// A tab's name, translated.
 fn tab_name(tab: SideTab) -> String {
@@ -87,7 +88,7 @@ fn tab_name(tab: SideTab) -> String {
         SideTab::Overview => tr("Overview"),
         SideTab::Checks => tr("Checks"),
         SideTab::Outline => tr("Outline"),
-        SideTab::Starred => tr("Starred"),
+        SideTab::Saved => tr("Saved"),
     }
 }
 
@@ -102,7 +103,7 @@ fn tab_command(tab: SideTab) -> crate::palette::AppCommand {
         SideTab::Overview => crate::palette::AppCommand::SideOverview,
         SideTab::Checks => crate::palette::AppCommand::SideChecks,
         SideTab::Outline => crate::palette::AppCommand::SideOutline,
-        SideTab::Starred => crate::palette::AppCommand::SideStarred,
+        SideTab::Saved => crate::palette::AppCommand::SideSaved,
     }
 }
 

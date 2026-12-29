@@ -96,7 +96,7 @@ fn project_follow_ups_list(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
 
 /// Who a call speaks for: an MCP client, or a CLI a coding agent Craft Anything started runs, is
 /// an AI; the app and a CLI the person runs are the person.
-fn by(ctx: &Ctx<'_>) -> AddedBy {
+pub(super) fn by(ctx: &Ctx<'_>) -> AddedBy {
     if matches!(ctx.caller, crate::Caller::Mcp | crate::Caller::Agent) { AddedBy::Agent } else { AddedBy::Person }
 }
 

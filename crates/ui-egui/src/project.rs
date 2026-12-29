@@ -419,9 +419,10 @@ impl CraftApp {
             self.read_conversation(&ws);
             self.load_asked(&ws);
             // Another window, the CLI or an agent may have changed what waits for after its build,
-            // or its stars.
+            // its stars or its saved selections.
             self.follow_ups.forget(&ws.root);
             self.stars.forget(&ws.root);
+            self.selections.forget(&ws.root);
         }
         // Keep what the early poll refreshed for this project; a different project takes the
         // sidebar's workspace.
@@ -618,6 +619,7 @@ impl CraftApp {
         // They keep their ids where the new read doesn't use them.
         items.append(self.state.feed.split_off(read.retained_items));
         self.state.feed = items;
+        crate::selecting::conversation_replaced(self);
         if !self.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { answer: None, .. })) {
             self.asking.remove(&root);
         }
@@ -840,6 +842,8 @@ impl CraftApp {
             return;
         }
         self.refresh_projects();
+        // The builder may have starred messages or saved selections.
+        finished.iter().for_each(|(end, _)| crate::selections::read_again(self, &end.root));
         // Projects whose queued request is being taken off the list to start now: the work isn't
         // done, so their end isn't told; the queued run's own end is (or this one's, if it doesn't
         // start: `follow_ups`).
@@ -1751,9 +1755,13 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     } else {
         (theme::ControlSize::Medium, theme::pad::BAR)
     };
-    egui::Panel::top("project-bar")
-        .frame(egui::Frame::new().fill(t.canvas).inner_margin(bar_pad))
-        .show(ui, |ui| crate::guard_ui(ui, "project bar", |ui| crate::project_bar::show(app, ui, &ws, bar_size)));
+    egui::Panel::top("project-bar").frame(egui::Frame::new().fill(t.canvas).inner_margin(bar_pad)).show(ui, |ui| {
+        // While messages are being selected, what to do with them, in the same room: nothing on
+        // the page moves, and the bar stays in view without covering anything.
+        crate::guard_ui(ui, "project bar", |ui| {
+            if crate::selecting::on(app) { crate::selecting::bar(app, ui, bar_size) } else { crate::project_bar::show(app, ui, &ws, bar_size) }
+        })
+    });
     // The project's details sit on the right, where there's room for them beside a readable
     // feed; in a narrow window they are folded, and open over the feed (`panes`).
     crate::panes::side(app, ui, page, |app, ui| side(app, ui, &ws));
@@ -2484,7 +2492,7 @@ pub(crate) fn is_fresh_conversation_note(item: &FeedItem) -> bool {
 
 /// Whether items out of view are needed this frame: a screen reader reads them, the keyboard may
 /// move into them or be in them, and a selection that loses an end is dropped.
-fn needs_whole_feed(ui: &Ui) -> bool {
+pub(crate) fn needs_whole_feed(ui: &Ui) -> bool {
     let ctx = ui.ctx();
     let moves = ui.input(|i| {
         i.events.iter().any(|e| {
@@ -2561,6 +2569,7 @@ fn draw_items(
         goto: goto.flatten(),
         went: false,
         stars,
+        selected: app.selecting.as_ref().filter(|s| s.root == ws.root).map(|s| s.ticked.clone()),
         clip_top: ui.clip_rect().top(),
         top: None,
         drawn: Vec::new(),
@@ -2606,6 +2615,7 @@ fn draw_items(
     match pass.pressed.take() {
         Some((id, Pressed::Star(on))) => app.set_star(&id, on),
         Some((id, Pressed::Window)) => crate::message_window::open_from(app, ctx, ws, &id),
+        Some((id, Pressed::Select { range })) => crate::selecting::pressed(app, ctx, ws, items, &id, range),
         None => {}
     }
     if pass.revealed
@@ -2658,6 +2668,9 @@ enum Pressed {
     Star(bool),
     /// Open it in its own window.
     Window,
+    /// Select it, or, when messages are being selected, tick it or not; with `range`, every message
+    /// from the last one ticked to it.
+    Select { range: bool },
 }
 
 /// One frame's drawing of the feed.
@@ -2668,6 +2681,8 @@ struct Pass<'a> {
     went: bool,
     /// The starred messages' numbers.
     stars: std::collections::HashSet<u64>,
+    /// The messages selected, while they are being selected (`crate::selecting`).
+    selected: Option<std::collections::HashSet<u64>>,
     /// The top of the feed's view, and the first item that reaches below it: the outline's
     /// current row.
     clip_top: f32,
@@ -2865,10 +2880,14 @@ impl Pass<'_> {
         let star = message_actions::is_kept(item, &id).then(|| id.number().is_some_and(|n| self.stars.contains(&n)));
         let starred = star == Some(true);
         let beside = message_actions::beside(self.width);
-        let actions_id = prose.with("actions");
+        let actions_id = message_actions::row_id(&ws.root, &id);
         let mut action = None;
-        // Behind the item: a mark on one holding a find match, stronger on the match shown.
-        let backdrop = self.found.binary_search(&i).is_ok().then(|| ui.painter().add(egui::Shape::Noop));
+        // While messages are being selected (`crate::selecting`), whether this one is.
+        let ticked = self.selected.as_ref().map(|s| id.number().is_some_and(|n| s.contains(&n)));
+        // Behind the item: a mark on one holding a find match, stronger on the match shown, and on
+        // one selected.
+        let found = self.found.binary_search(&i).is_ok();
+        let backdrop = (found || ticked == Some(true)).then(|| ui.painter().add(egui::Shape::Noop));
         #[cfg(test)]
         ITEMS_LAID_OUT.with(|n| n.set(n.get() + 1));
         let t = self.t;
@@ -2890,7 +2909,7 @@ impl Pass<'_> {
                         let (bubble, _) = chat::user_bubble_beside(ui, text.text(), false, 0.0);
                         (bubble, egui::pos2(name.left() - room, name.center().y - theme::ControlSize::Small.height() / 2.0))
                     };
-                    action = message_actions::row(ui, actions_id, over, at, star);
+                    action = message_actions::row(ui, actions_id, over, at, star, ticked, text.text());
                 }
                 FeedItem::Step { text, .. } => chat::activity_row(ui, RichText::new(text).color(t.text_dim).size(theme::SMALL)),
                 FeedItem::Paused => chat::activity_row(ui, RichText::new(tr("Paused.")).color(t.text_dim).size(theme::SMALL)),
@@ -2914,7 +2933,8 @@ impl Pass<'_> {
                     };
                     let p = feed_view::prose(ui, prose, words.trim(), *streaming, !advanced, if beside { room } else { 0.0 }, |ui, over| {
                         let top = line.map_or(over.top(), |y| y - theme::ControlSize::Small.height() / 2.0);
-                        action = message_actions::row(ui, actions_id, over, egui::pos2(over.right() - message_actions::width(), top), star);
+                        let at = egui::pos2(over.right() - message_actions::width(), top);
+                        action = message_actions::row(ui, actions_id, over, at, star, ticked, words.trim());
                     });
                     moving = p.moving;
                 }
@@ -2990,6 +3010,7 @@ impl Pass<'_> {
                 }
             }
             Some(message_actions::Action::Window) => self.pressed = Some((id.clone(), Pressed::Window)),
+            Some(message_actions::Action::Select) => self.pressed = Some((id.clone(), Pressed::Select { range: ui.input(|i| i.modifiers.shift) })),
             Some(message_actions::Action::Star) => self.pressed = Some((id.clone(), Pressed::Star(!starred))),
             None => {}
         }
@@ -3014,7 +3035,9 @@ impl Pass<'_> {
             let shape = if target {
                 egui::epaint::RectShape::new(rect, t.radius_sm, t.accent_soft, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Outside)
             } else {
-                egui::epaint::RectShape::filled(rect, t.radius_sm, t.accent_soft.gamma_multiply(0.45))
+                // A bubble has the accent wash itself, so the wash alone wouldn't show it selected.
+                let edge = if ticked == Some(true) { egui::Stroke::new(1.0, t.accent) } else { egui::Stroke::NONE };
+                egui::epaint::RectShape::new(rect, t.radius_sm, t.accent_soft.gamma_multiply(0.45), edge, egui::StrokeKind::Outside)
             };
             ui.painter().set(idx, shape);
         }
@@ -4051,6 +4074,26 @@ mod tests {
         app.set_star(&id, false);
         settle(&mut app);
         assert!(stars::read(&a.root).unwrap().is_empty(), "tried again, not refused");
+    }
+
+    /// What the builder starred and saved as a selection while its project was open is known once
+    /// its build ends.
+    #[test]
+    fn stars_and_selections_are_read_again_when_the_build_ends() {
+        use craft_anything_engine::workspace::{selections, stars};
+        let (_d, ws, n) = crate::message_window::tests::project();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(ws.clone());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        settle_conversation(&mut app);
+        assert!(crate::stars::of(&mut app, &ws.root).is_empty() && crate::selections::of(&mut app, &ws.root).unwrap().is_empty());
+        stars::add(&ws, n[0]).unwrap();
+        selections::save(&ws, "The builder's", &n, craft_anything_engine::workspace::follow_ups::AddedBy::Agent).unwrap();
+        runs.finish(&ws.root);
+        app.poll_run();
+        assert_eq!((crate::stars::of(&mut app, &ws.root).len(), crate::selections::of(&mut app, &ws.root).unwrap().len()), (1, 1));
+        app.runs.stop_all();
     }
 
     /// A question saved in the project holds its queue also while its conversation is still being
@@ -5622,6 +5665,53 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("feed-work", &root, &first)), true));
         let opened = laid_out(&mut app, vec![tab]);
         assert!(opened > whole && opened <= whole + 3, "{opened} laid out with one run of three open, {whole} without");
+    }
+
+    /// Selecting messages doesn't lay out the ones out of view: they are ticked by number. It goes
+    /// on when the conversation is read again with every one of them, and stops when one is gone.
+    #[test]
+    fn selecting_lays_out_only_what_is_in_view_and_follows_the_conversation_read_again() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Game", "Make a game", TargetRef::None).unwrap();
+        let mut feed = craft_anything_engine::feed::load_for_write(&ws);
+        for i in 0..100 {
+            feed.push(FeedItem::User(UserItem::Text(format!("Request {i}"))));
+            feed.push(FeedItem::Agent { text: format!("Answer {i}."), streaming: false });
+        }
+        craft_anything_engine::feed::save(&ws.root, &mut feed).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Experienced, true));
+        app.open_workspace(ws.clone());
+        settle_conversation(&mut app);
+        let ctx = egui::Context::default();
+        CraftApp::setup_context(&ctx);
+        let quiet = |app: &mut CraftApp| {
+            for _ in 0..8 {
+                ITEMS_LAID_OUT.with(|n| n.set(0));
+                painted(&ctx, app, Vec::new(), 1);
+            }
+            ITEMS_LAID_OUT.with(std::cell::Cell::get)
+        };
+        let before = quiet(&mut app);
+        assert!(before > 0 && before < app.state.feed.len(), "{before} of {}", app.state.feed.len());
+        crate::selecting::toggle(&mut app, &ctx);
+        app.selecting.as_mut().unwrap().ticked = app.state.feed.entries().filter_map(|e| e.id.number()).collect();
+        // Selecting with the pointer: a control with the keyboard needs every item, as before.
+        ctx.memory_mut(|m| m.stop_text_input());
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        let selecting = quiet(&mut app);
+        assert!(app.selecting.is_some() && selecting <= before, "{selecting} laid out while selecting, {before} before");
+        app.read_conversation(&ws);
+        settle_conversation(&mut app);
+        assert!(app.selecting.is_some(), "the same conversation, read again");
+        let mut feed = craft_anything_engine::feed::load_for_write(&ws);
+        feed.clear();
+        feed.push(FeedItem::User(UserItem::Text("Start over".into())));
+        craft_anything_engine::feed::save(&ws.root, &mut feed).unwrap();
+        app.read_conversation(&ws);
+        settle_conversation(&mut app);
+        assert!(app.selecting.is_none(), "one without the messages ticked");
     }
 
     #[test]

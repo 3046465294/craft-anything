@@ -3287,7 +3287,15 @@ branch and merged into that one after review and green checks.
       side panel has a Starred tab that lists the starred messages, goes to one, opens it and
       takes its star off; a message's own window stays in view while the conversation goes on,
       several at once — branch `feature/r2.14-message-actions`
-- [ ] Select messages and save them as a named selection to open later
+- [x] Select messages, next to each other or not, and save them as a named selection to open
+      later: every message has a Select action and, while selecting, a checkbox; a bar over the
+      page saves, copies or opens the ones ticked; the side panel's Starred tab is now Saved, with
+      the starred messages and the selections, each opened in its own window, shown and changed in
+      the conversation, renamed or removed; the CLI and MCP have the same through the
+      `project_selection_*` tools — branch `feature/r2.14-saved-selections`
+- [ ] Send a saved selection's messages to the builder with the next request, as what it is about
+- [ ] A pinned build's Rename and Delete dialogs, closed with Esc or a click outside, give the
+      keyboard back to what opened them, as a selection's do (`selections::give_back`)
 - [ ] Leave the time a build waited for the person's answers or approvals out of its estimate:
       record each wait (approvals and questions are answered in other processes too, so through
       the project's inbox) and subtract it from the round's time
@@ -3317,8 +3325,8 @@ branch and merged into that one after review and green checks.
       `bugfix/r2.14-final-review`
 - [ ] Read a project's small records off the UI thread: the queued requests (`follow_ups::read`),
       the suggested requests (`try_next::latest_round`), the rounds (`project_side::load_rounds`),
-      the stars (`stars::of`), and the project and its waiting questions when a build ends
-      (`after_build`)
+      the stars (`stars::of`), the saved selections (`selections::of`), and the project and its
+      waiting questions when a build ends (`after_build`)
 - [ ] The outline, the side panel and the find bar copy or go through the whole conversation on
       every frame (`outline.rs`, `project_side.rs`, `find.rs`): keep what they need and update it
       only when the conversation changes

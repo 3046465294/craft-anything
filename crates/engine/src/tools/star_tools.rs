@@ -72,7 +72,7 @@ pub struct StarParams {
     pub id: u64,
 }
 
-fn open(project: &Path) -> Result<Workspace, ToolError> {
+pub(super) fn open(project: &Path) -> Result<Workspace, ToolError> {
     Workspace::open(project).map_err(|e| {
         ToolError::new(ErrorCode::NotFound, format!("{} isn't a project folder: {}", project.display(), e.message))
             .with_remediation("Pass a folder from project_list (it holds craft.json).")
