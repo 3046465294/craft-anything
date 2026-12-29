@@ -1,11 +1,11 @@
 //! The bar over a project's page (R2.14): the project's name and how it stands on the left; on the
 //! right, the button that shows what it made and a labelled More button holding the rare actions
-//! (rename, duplicate, the build limits, the build report, and delete last, apart and in the
-//! danger colour). Each
-//! entry runs one of the palette's commands ([`AppCommand`]), which goes through the project's
-//! tools as the CLI and MCP do. A narrow page cuts the name short first (the whole name is its
-//! tooltip and its accessible name), then More keeps only its icon, then the status only its icon;
-//! the button that shows the result keeps its words.
+//! (rename, duplicate, the build limits, the build report, a new builder conversation, and delete
+//! last, apart and in the danger colour). Each entry runs one of the palette's commands
+//! ([`AppCommand`]), which goes through the project's tools as the CLI and MCP do. A narrow page
+//! cuts the name short first (the whole name is its tooltip and its accessible name), then More
+//! keeps only its icon, then the status only its icon; the button that shows the result keeps its
+//! words.
 
 use crate::i18n::tr;
 use crate::palette::{self, AppCommand};

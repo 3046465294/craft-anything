@@ -748,7 +748,7 @@ fn main() {
     };
     if want("zz-more-menu-open") {
         // The builder has worked on it, so its conversation can start again.
-        let worked_on = || {
+        let worked_on = move || {
             let mut a = finished_site();
             if let Some(ws) = a.workspace.as_mut() {
                 ws.manifest.last_reply = "Your version is ready.".into();

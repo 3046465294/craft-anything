@@ -277,21 +277,21 @@ fn lower_first(s: &str) -> String {
 /// The three choices of an approval, the same on its card and in the region: the answer and what
 /// the feed then says. They wrap onto more lines when a language's words don't fit on one.
 pub fn choices(ui: &mut Ui, r: &Request) -> Option<(String, Answer, String)> {
-    choices_sized(ui, r, theme::ControlSize::Medium, "Always for this project")
+    choices_sized(ui, r, theme::ControlSize::Medium, false)
 }
 
 /// [`choices`] in small controls. Where a language's words don't fit on two lines, "Always for this
 /// project" shows its first word, and keeps the whole of it as its name and tooltip.
 fn small_choices(ui: &mut Ui, r: &Request) -> Option<(String, Answer, String)> {
     let size = theme::ControlSize::Small;
-    let always = "Always for this project";
     let width = |label: &'static str| widgets::Button::new(widgets::ButtonKind::Secondary, label).size(size).width(ui);
-    let (once, whole, no, gap) = (width("Allow once"), width(always), width("Don't allow"), ui.spacing().item_spacing.x);
+    let (once, whole, no, gap) = (width("Allow once"), width("Always for this project"), width("Don't allow"), ui.spacing().item_spacing.x);
     let two_lines = (once + gap + whole).min(whole + gap + no) <= ui.available_width();
-    choices_sized(ui, r, size, if r.action.is_some() && !two_lines { "Always" } else { always })
+    choices_sized(ui, r, size, !two_lines)
 }
 
-fn choices_sized(ui: &mut Ui, r: &Request, size: theme::ControlSize, always: &'static str) -> Option<(String, Answer, String)> {
+/// `short`: "Always for this project" shows its first word.
+fn choices_sized(ui: &mut Ui, r: &Request, size: theme::ControlSize, short: bool) -> Option<(String, Answer, String)> {
     use widgets::ButtonKind::{Primary, Secondary};
     let mut out = None;
     ui.horizontal_wrapped(|ui| {
@@ -301,13 +301,13 @@ fn choices_sized(ui: &mut Ui, r: &Request, size: theme::ControlSize, always: &'s
         // An approval with no kind of action (going past a spending limit) has nothing to
         // remember for the project, so it's only allowed once.
         if r.action.is_some() {
-            let button = ui.add(widgets::Button::new(Secondary, always).size(size));
-            let whole = tr("Always for this project");
-            let button = if tr(always) == whole {
-                button
-            } else {
+            let button = if short {
+                let whole = tr("Always for this project");
+                let button = ui.add(widgets::Button::new(Secondary, "Always").size(size));
                 ui.ctx().accesskit_node_builder(button.id, |n| n.set_label(whole.clone()));
                 button.on_hover_text(whole)
+            } else {
+                ui.add(widgets::Button::new(Secondary, "Always for this project").size(size))
             };
             if button.clicked() {
                 out = Some((r.id.clone(), Answer { allow: Some(true), always: true, ..Default::default() }, tr("Allowed for this project")));
