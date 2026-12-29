@@ -1115,6 +1115,12 @@ impl AcpConversation {
     fn end_unanswered_stop(&mut self, now: Instant) {
         let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(s) = g.as_mut() else { return };
+        // The turn may already have settled another way (the process exited during the grace
+        // period and `poll` reported it): then there is nothing left to settle a second time.
+        if !self.busy.load(Ordering::SeqCst) {
+            s.core.cancel_deadline = None;
+            return;
+        }
         let Some(outs) = s.core.cancel_timed_out(now) else { return };
         s.apply(outs, &self.shared, &self.tx, &self.busy);
         let session = s.core.session_id();
@@ -1207,6 +1213,10 @@ impl Conversation for AcpConversation {
         // An agent that exits mid-message would otherwise leave the conversation busy forever.
         if self.busy.load(Ordering::SeqCst) && self.proc.as_mut().is_some_and(RunningProcess::is_finished) {
             self.busy.store(false, Ordering::SeqCst);
+            // This settlement is the turn's end, even if a cancellation grace period was running.
+            if let Some(s) = self.lock().as_mut() {
+                s.core.cancel_deadline = None;
+            }
             let ready = self.lock().as_ref().is_some_and(|s| s.core.ready);
             self.failure = Some(TurnFailure::new(if ready { FailureKind::Transient } else { FailureKind::Unknown }));
             let tail = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
