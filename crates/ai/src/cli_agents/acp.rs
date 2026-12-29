@@ -686,12 +686,13 @@ impl AcpCore {
         ])
     }
 
-    /// The agent's input is gone (a write to it failed): the message in progress fails, marked
-    /// retryable only once the session was up, since a fresh process can then pick it up. Before
-    /// that the start itself failed, and a retry would fail the same way.
+    /// The agent's input is gone (a write to it failed): the message in progress fails. It is
+    /// never marked retryable: the failed write may have been the message itself, so an automatic
+    /// retry continuing the saved session could carry on the previous request instead of
+    /// delivering this one. The person sending it again delivers it whole.
     pub fn transport_lost(&mut self) -> Vec<Out> {
         let mut out = self.end_thought();
-        self.failure = Some(TurnFailure::new(if self.ready { FailureKind::Transient } else { FailureKind::Unknown }));
+        self.failure = Some(TurnFailure::new(FailureKind::Unknown));
         self.abandon_message();
         out.extend([
             Out::Event(AgentEvent::Error {
@@ -765,6 +766,10 @@ struct Shared {
     /// A write to the agent failed. Its message was settled then, and nothing more goes out or is
     /// said for this process: the next send starts a new one ([`AcpConversation::send_prompt`]).
     broken: bool,
+    /// Which process this state belongs to. A replaced process's output callbacks and approval
+    /// threads carry its generation and are ignored once a newer process is installed, so a late
+    /// line from the old agent can't answer the new one's requests (ids restart each process).
+    generation: u64,
 }
 
 type SharedRef = Arc<Mutex<Option<Shared>>>;
@@ -789,11 +794,12 @@ impl Shared {
                 }
                 Out::TurnEnded => busy.store(false, Ordering::SeqCst),
                 Out::Decide { call_id, tool, input } => {
-                    let (sh, tx2, busy2, approver, id) = (shared.clone(), tx.clone(), busy.clone(), self.approver.clone(), call_id.clone());
+                    let (sh, tx2, busy2, approver, id, generation) =
+                        (shared.clone(), tx.clone(), busy.clone(), self.approver.clone(), call_id.clone(), self.generation);
                     let spawned = std::thread::Builder::new().name("acp-approval".into()).spawn(move || {
                         let allow = approver.is_some_and(|a| a(&tool, &input));
                         let mut g = sh.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(s) = g.as_mut() {
+                        if let Some(s) = g.as_mut().filter(|s| s.generation == generation) {
                             let outs = s.core.answer(&id, allow);
                             s.apply(outs, &sh, &tx2, &busy2);
                         }
@@ -861,6 +867,8 @@ pub struct AcpConversation {
     auth: Option<(String, String)>,
     /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
     deep: bool,
+    /// The generation the next spawned process gets ([`Shared::generation`]).
+    next_generation: u64,
 }
 
 impl AcpConversation {
@@ -1003,6 +1011,7 @@ impl AcpConversation {
             session_config: Vec::new(),
             auth: None,
             deep: false,
+            next_generation: 0,
         }
     }
 
@@ -1031,7 +1040,9 @@ impl AcpConversation {
         if self.approver.is_some() {
             core = core.deciding();
         }
-        *self.lock() = Some(Shared { core, stdin: None, stderr: VecDeque::new(), approver: self.approver.clone(), broken: false });
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        *self.lock() = Some(Shared { core, stdin: None, stderr: VecDeque::new(), approver: self.approver.clone(), broken: false, generation });
         let (shared, tx, busy) = (self.shared.clone(), self.tx.clone(), self.busy.clone());
         let shared_err = self.shared.clone();
         let tx_err = tx.clone();
@@ -1050,22 +1061,23 @@ impl AcpConversation {
             .stderr_cap(1 << 20)
             .on_stdout_line(move |l| {
                 let mut g = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(s) = g.as_mut() {
+                // A replaced process's late line finds a newer generation and is ignored: its
+                // request ids restart, so it could otherwise answer the new process's prompt.
+                if let Some(s) = g.as_mut().filter(|s| s.generation == generation) {
                     let outs = s.core.line(l);
                     s.apply(outs, &shared, &tx, &busy);
                 }
             })
             .on_stderr_line(move |l| {
+                let mut g = shared_err.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(s) = g.as_mut().filter(|s| s.generation == generation) else { return };
                 if !l.trim().is_empty() {
                     let _ = tx_err.send(AgentEvent::Output { text: l.to_string() });
                 }
-                let mut g = shared_err.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(s) = g.as_mut() {
-                    if s.stderr.len() >= 20 {
-                        s.stderr.pop_front();
-                    }
-                    s.stderr.push_back(l.to_string());
+                if s.stderr.len() >= 20 {
+                    s.stderr.pop_front();
                 }
+                s.stderr.push_back(l.to_string());
             })
             .label(name.clone())
             .remediation(format!("Install {name}, or choose its program in Settings → AI."))
@@ -1144,6 +1156,12 @@ impl AcpConversation {
                     cost_usd: None,
                     cost_is_estimate: false,
                 });
+                return;
+            }
+            // Startup itself settled the turn (its first write failed): the error and TurnDone
+            // already went out, and queuing the prompt would clear the typed failure and wait on
+            // a process that can't take it.
+            if self.input_lost() {
                 return;
             }
         }
@@ -2046,7 +2064,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
     #[test]
     fn a_failed_write_settles_the_message_once_and_stops_the_agent() {
         // No input to write to: the write fails the way a closed pipe does.
-        let mut s = Shared { core: prompting(), stdin: None, stderr: VecDeque::new(), approver: None, broken: false };
+        let mut s = Shared { core: prompting(), stdin: None, stderr: VecDeque::new(), approver: None, broken: false, generation: 1 };
         let (tx, rx) = std::sync::mpsc::channel();
         let busy = Arc::new(AtomicBool::new(true));
         let cell: SharedRef = Arc::new(Mutex::new(None));
@@ -2058,15 +2076,22 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert!(rx.try_iter().next().is_none(), "nothing more is said for the settled message");
     }
 
-    /// Losing the agent's input before its session is up is a failed start: a retry starts it again
-    /// from scratch, so it's not marked retryable.
+    /// Losing the agent's input is never retried automatically, before the session is up or
+    /// after: the failed write may have been the message itself, and a retry continuing the
+    /// saved session would carry on the previous request instead of delivering this one.
     #[test]
-    fn losing_the_input_before_the_session_is_up_is_not_retried() {
+    fn losing_the_input_is_not_retried_automatically() {
         let mut c = core(None);
         c.start();
         let outs = c.transport_lost();
         assert!(outs.contains(&Out::TurnEnded));
         assert!(!c.failure.expect("typed").retryable());
+
+        let mut c = prompting();
+        assert!(c.ready);
+        let outs = c.transport_lost();
+        assert!(outs.contains(&Out::TurnEnded));
+        assert!(!c.failure.expect("typed").retryable(), "a ready session doesn't prove the message arrived");
     }
 
     /// A stand-in agent whose first process never answers the stopped prompt or its cancellation.
