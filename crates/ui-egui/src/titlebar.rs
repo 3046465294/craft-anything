@@ -764,7 +764,7 @@ fn deep_toggle(app: &mut CraftApp, ui: &mut Ui, words: bool) {
     // The little switch.
     let sw = egui::Rect::from_center_size(egui::pos2(rect.right() - 18.0 * s, rect.center().y), Vec2::new(22.0, 12.0) * s);
     let how = ui.ctx().animate_bool(resp.id, deep);
-    ui.painter().rect_filled(sw, 6.0 * s, if deep { t.accent } else { t.pressed });
+    ui.painter().rect_filled(sw, 6.0 * s, switch_track(&t, deep));
     let knob_x = egui::lerp(sw.left() + 6.0 * s..=sw.right() - 6.0 * s, how);
     ui.painter().circle_filled(egui::pos2(knob_x, sw.center().y), 4.5 * s, t.on_accent);
     widgets::focus_ring(ui, &resp, rect);
@@ -786,6 +786,12 @@ fn deep_toggle(app: &mut CraftApp, ui: &mut Ui, words: bool) {
     if resp.clicked() {
         app.set_deep(!deep);
     }
+}
+
+/// The colour of the Clean room switch's track: the app colour in Deep mode, else the colour of a
+/// field's edge, the quietest that shows on the bar.
+fn switch_track(t: &Tokens, deep: bool) -> egui::Color32 {
+    if deep { t.accent } else { t.field_border }
 }
 
 /// A choice in the AI picker.
@@ -924,6 +930,21 @@ mod tests {
             deep_words: 140.0,
             deep_icon: 66.0,
             more: 38.0,
+        }
+    }
+
+    /// The Clean room switch shows on the bar, and its knob on its track, on or off, in both
+    /// themes: 3:1, as any control.
+    #[test]
+    fn the_clean_room_switch_shows_on_the_bar_on_or_off() {
+        for k in theme::ThemeKind::ALL {
+            let t = Tokens::for_kind(k);
+            for deep in [false, true] {
+                let track = switch_track(&t, deep);
+                let (on_bar, knob) = (theme::contrast(track, t.chrome), theme::contrast(t.on_accent, track));
+                assert!(on_bar >= 3.0, "{k:?}, deep {deep}: the track on the bar: {on_bar:.2} (the old one {:.2})", theme::contrast(t.pressed, t.chrome));
+                assert!(knob >= 3.0, "{k:?}, deep {deep}: the knob on the track: {knob:.2}");
+            }
         }
     }
 
