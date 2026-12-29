@@ -37,6 +37,9 @@ pub enum AppCommand {
     QueueFollowUp,
     /// Star the message the keyboard is in, or take its star off (`crate::stars`).
     StarMessage,
+    /// The message the keyboard is in, copied or in a window of its own (`crate::message_actions`).
+    CopyMessage,
+    OpenMessage,
     /// The open project's rare actions, as its page's More menu has them.
     RenameProject,
     DuplicateProject,
@@ -53,8 +56,10 @@ pub enum AppCommand {
     /// The side panel's tabs.
     SideOverview,
     SideChecks,
-    /// Advanced mode's third tab (`crate::outline`).
+    /// Advanced mode's own tab (`crate::outline`).
     SideOutline,
+    /// The starred messages (`crate::stars`).
+    SideStarred,
     /// The keyboard to the next or the previous pane of a project's page (`crate::keys`).
     NextPane,
     PreviousPane,
@@ -351,8 +356,12 @@ pub(crate) fn run_app_command(app: &mut CraftApp, ctx: &egui::Context, c: AppCom
             };
             app.set_ui_scale(ctx, to);
         }
-        AppCommand::SideOverview | AppCommand::SideChecks => {
-            app.state.side_tab = if c == AppCommand::SideOverview { SideTab::Overview } else { SideTab::Checks };
+        AppCommand::SideOverview | AppCommand::SideChecks | AppCommand::SideStarred => {
+            app.state.side_tab = match c {
+                AppCommand::SideOverview => SideTab::Overview,
+                AppCommand::SideChecks => SideTab::Checks,
+                _ => SideTab::Starred,
+            };
             panes::set_open(app, Pane::Side, true);
         }
         // The outline is Advanced mode's: in Simple mode the command says so rather than switching
@@ -365,6 +374,8 @@ pub(crate) fn run_app_command(app: &mut CraftApp, ctx: &egui::Context, c: AppCom
             panes::set_open(app, Pane::Side, true);
         }
         AppCommand::StarMessage => crate::stars::star_focused(app),
+        AppCommand::CopyMessage => crate::message_actions::copy_focused(app, ctx),
+        AppCommand::OpenMessage => crate::message_actions::open_focused(app, ctx),
         AppCommand::NextPane | AppCommand::PreviousPane => crate::keys::move_pane(app, ctx, c == AppCommand::NextPane),
         AppCommand::FindInFeed => crate::find::open(app, ctx),
         AppCommand::FocusPrompt => crate::project::focus_prompt(ctx),

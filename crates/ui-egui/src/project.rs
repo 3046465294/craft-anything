@@ -10,7 +10,7 @@ use crate::notice::Notice;
 use crate::state::{Feed, FeedItem, MakeDraft, Modal, PlanStatus, PlanStep, Screen, UserItem};
 use crate::theme::{self, Tokens};
 use crate::widgets::NamedScroll as _;
-use crate::{CraftApp, Done, chat, feed_view, icons, prompt_box, widgets};
+use crate::{CraftApp, Done, chat, feed_view, icons, message_actions, prompt_box, widgets};
 use craft_anything_ai::AgentEvent;
 use craft_anything_ai::rebuild::activity::{Action, ActivityNow};
 use craft_anything_ai::rebuild::feed::{self, FeedId, apply};
@@ -2281,7 +2281,7 @@ pub(crate) fn usage_details(app: &CraftApp, ui: &mut Ui, ws: &Workspace) -> bool
 fn feed(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, waiting: &[Note]) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
-    if app.conversation_jobs.reading.as_ref().is_some_and(|read| read.root == ws.root) {
+    if reading_conversation(app, &ws.root) {
         widgets::working_since(ui, "Reading the conversation", None, None, None);
     }
     let mut answers: Vec<(String, Answer, String)> = Vec::new();
@@ -2442,6 +2442,12 @@ fn run_details(app: &mut CraftApp, ui: &mut Ui, status_row: bool) {
     }
 }
 
+/// Whether the project at `root` is having its conversation read, so an item not in it yet may
+/// still come.
+pub(crate) fn reading_conversation(app: &CraftApp, root: &Path) -> bool {
+    app.conversation_jobs.reading.as_ref().is_some_and(|read| read.root == root)
+}
+
 /// How tall each item of a conversation was last drawn, while what decides that (the project, the
 /// column's width, the scale, the font, the mode and the language) stays the same.
 #[derive(Default)]
@@ -2550,8 +2556,7 @@ fn draw_items(
     if goto == Some(None) {
         app.outline.goto = None;
     }
-    // The starred messages, marked in Advanced mode, where each message has its star button.
-    let stars = if advanced { crate::stars::of(app, &ws.root) } else { Default::default() };
+    let stars = crate::stars::of(app, &ws.root);
     let mut pass = Pass {
         goto: goto.flatten(),
         went: false,
@@ -2559,7 +2564,7 @@ fn draw_items(
         clip_top: ui.clip_rect().top(),
         top: None,
         drawn: Vec::new(),
-        star: None,
+        pressed: None,
         find,
         found,
         reveal,
@@ -2598,8 +2603,10 @@ fn draw_items(
     }
     app.outline.top = pass.top.map(|i| (ws.root.clone(), i));
     note_focused_item(app, ctx, ws, items, &pass.drawn, ui.layer_id(), ui.clip_rect());
-    if let Some((id, on)) = pass.star.take() {
-        app.set_star(&id, on);
+    match pass.pressed.take() {
+        Some((id, Pressed::Star(on))) => app.set_star(&id, on),
+        Some((id, Pressed::Window)) => crate::message_window::open_from(app, ctx, ws, &id),
+        None => {}
     }
     if pass.revealed
         && let Some(f) = app.state.keys.find.as_mut()
@@ -2645,13 +2652,21 @@ thread_local! {
     static ITEMS_LAID_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What a press on a message's actions asks of the app (`crate::message_actions`).
+enum Pressed {
+    /// Star it, or (`false`) take its star off.
+    Star(bool),
+    /// Open it in its own window.
+    Window,
+}
+
 /// One frame's drawing of the feed.
 struct Pass<'a> {
     /// The item the outline chose (`crate::outline`), to bring into view and give the keyboard;
     /// it was, this frame.
     goto: Option<usize>,
     went: bool,
-    /// The starred messages' numbers (Advanced mode only).
+    /// The starred messages' numbers.
     stars: std::collections::HashSet<u64>,
     /// The top of the feed's view, and the first item that reaches below it: the outline's
     /// current row.
@@ -2659,8 +2674,8 @@ struct Pass<'a> {
     top: Option<usize>,
     /// The items drawn this frame, where they are.
     drawn: Vec<(usize, egui::Rect)>,
-    /// A star button pressed: the message, and whether it is now to be starred.
-    star: Option<(FeedId, bool)>,
+    /// A message's action pressed that the app does once the feed is drawn.
+    pressed: Option<(FeedId, Pressed)>,
     /// The item of the find bar's match shown (`crate::find`), every item with a match (sorted),
     /// and whether the match shown is still to be brought into view; it was, this frame.
     find: Option<usize>,
@@ -2753,7 +2768,7 @@ impl Pass<'_> {
             let drawn = ui.push_id(("feed run", &first), |ui| {
                 ui.multiply_opacity(shown);
                 if named {
-                    feed_view::speaker(ui, feed_view::Speaker::Builder(builder));
+                    feed_view::speaker(ui, feed_view::Speaker::Builder(builder), 0.0);
                 }
                 feed_view::work_row(ui, fold, &feed_view::parts(&summary), open)
             });
@@ -2845,11 +2860,13 @@ impl Pass<'_> {
         if !(target && self.reveal) && !goto && self.skip(ui, &key, size_mark(item, shown).filter(|_| i + 1 < items.len())) {
             return;
         }
-        // Advanced mode: a message that is saved has its star button, and shows its star.
-        let starrable = self.advanced && matches!(item, FeedItem::User(_) | FeedItem::Agent { .. }) && id.number().is_some();
-        let starred = starrable && id.number().is_some_and(|n| self.stars.contains(&n));
-        let beside = if starrable { crate::stars::SIDE + theme::space::XS } else { 0.0 };
-        let mut star_pressed = false;
+        // A message's actions: beside it, or in a narrow column on the line over it. A saved
+        // message can be starred and opened in its own window; any can be copied.
+        let star = message_actions::is_kept(item, &id).then(|| id.number().is_some_and(|n| self.stars.contains(&n)));
+        let starred = star == Some(true);
+        let beside = message_actions::beside(self.width);
+        let actions_id = prose.with("actions");
+        let mut action = None;
         // Behind the item: a mark on one holding a find match, stronger on the match shown.
         let backdrop = self.found.binary_search(&i).is_ok().then(|| ui.painter().add(egui::Shape::Noop));
         #[cfg(test)]
@@ -2864,32 +2881,42 @@ impl Pass<'_> {
             ui.multiply_opacity(faded);
             match item {
                 FeedItem::User(text) => {
-                    feed_view::speaker(ui, feed_view::Speaker::You);
-                    if starrable {
-                        let (bubble, at) = chat::user_bubble_beside(ui, text.text(), false, beside);
-                        star_pressed = crate::stars::button(ui, bubble, at, starred);
+                    let room = message_actions::width() + theme::space::SM;
+                    let (over, at) = if beside {
+                        feed_view::speaker(ui, feed_view::Speaker::You, 0.0);
+                        chat::user_bubble_beside(ui, text.text(), false, message_actions::width())
                     } else {
-                        chat::user_bubble(ui, text.text(), false);
-                    }
+                        let name = feed_view::speaker(ui, feed_view::Speaker::You, room);
+                        let (bubble, _) = chat::user_bubble_beside(ui, text.text(), false, 0.0);
+                        (bubble, egui::pos2(name.left() - room, name.center().y - theme::ControlSize::Small.height() / 2.0))
+                    };
+                    action = message_actions::row(ui, actions_id, over, at, star);
                 }
                 FeedItem::Step { text, .. } => chat::activity_row(ui, RichText::new(text).color(t.text_dim).size(theme::SMALL)),
                 FeedItem::Paused => chat::activity_row(ui, RichText::new(tr("Paused.")).color(t.text_dim).size(theme::SMALL)),
                 FeedItem::Agent { text, streaming } => {
-                    if named {
-                        feed_view::speaker(ui, feed_view::Speaker::Builder(&self.builder));
-                    }
+                    let room = message_actions::width() + theme::space::SM;
+                    // The line over the message that its actions are on, in a narrow column.
+                    let line = if named {
+                        let name = feed_view::speaker(ui, feed_view::Speaker::Builder(&self.builder), if beside { 0.0 } else { room });
+                        (!beside).then(|| name.center().y)
+                    } else if beside {
+                        None
+                    } else {
+                        let (_, line) = ui.allocate_space(Vec2::new(ui.available_width(), theme::ControlSize::Small.height()));
+                        Some(line.center().y)
+                    };
                     // Without the builder's change list (R2.14), even half written as it streams.
                     let words = if *streaming {
                         craft_anything_engine::workspace::rounds::shown_streaming(text)
                     } else {
                         craft_anything_engine::workspace::rounds::shown_reply(text)
                     };
-                    let p = feed_view::prose(ui, prose, words.trim(), *streaming, !advanced, beside);
+                    let p = feed_view::prose(ui, prose, words.trim(), *streaming, !advanced, if beside { room } else { 0.0 }, |ui, over| {
+                        let top = line.map_or(over.top(), |y| y - theme::ControlSize::Small.height() / 2.0);
+                        action = message_actions::row(ui, actions_id, over, egui::pos2(over.right() - message_actions::width(), top), star);
+                    });
                     moving = p.moving;
-                    if starrable {
-                        let at = egui::pos2(p.rect.right() - chat::COPY - beside, p.rect.top());
-                        star_pressed = crate::stars::button(ui, p.rect, at, starred);
-                    }
                 }
                 // Tool-by-tool work is for Advanced mode; Simple mode shows the plain-words story.
                 FeedItem::Work { tools, notes } if advanced => work(ui, tools, notes, advanced, &t),
@@ -2956,8 +2983,15 @@ impl Pass<'_> {
         }
         let rect = drawn.response.rect;
         self.drawn.push((i, rect));
-        if star_pressed {
-            self.star = Some((id.clone(), !starred));
+        match action {
+            Some(message_actions::Action::Copy) => {
+                if let Some(words) = message_actions::words(item) {
+                    ui.ctx().copy_text(words.into_owned());
+                }
+            }
+            Some(message_actions::Action::Window) => self.pressed = Some((id.clone(), Pressed::Window)),
+            Some(message_actions::Action::Star) => self.pressed = Some((id.clone(), Pressed::Star(!starred))),
+            None => {}
         }
         // The item's own place for the keyboard, which the outline sends it to: there only while
         // it is being sent there or has the keyboard, so Tab doesn't stop on every message.

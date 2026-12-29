@@ -393,14 +393,15 @@ impl WorkbenchPane {
     }
 }
 
-/// What a project's side panel shows (R2.14): how the build stands, each round's check, or (in
-/// Advanced mode) the conversation's outline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// What a project's side panel shows (R2.14): how the build stands, each round's check, the
+/// starred messages, or (in Advanced mode) the conversation's outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum SideTab {
     #[default]
     Overview,
     Checks,
     Outline,
+    Starred,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

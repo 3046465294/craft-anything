@@ -565,10 +565,20 @@ Starred.
 Star removed.
 It wasn't starred.
 Its star wasn't removed.
-Stars are part of Advanced mode. Switch to Advanced at the top of the window to use them.
 Stars couldn't be read:
-Move the keyboard to a message first, then star it.
-Only a message can be starred: move the keyboard to one of yours or the builder's.
+Show the starred messages
+Starred messages
+No starred messages yet.
+Point at a message in the conversation and press its star, or move the keyboard to it and press {keys}. It is listed here, to find it again.
+Copy this message
+Message copied.
+Open this message in its own window
+Message
+Move the keyboard to a message first (Tab goes through its buttons).
+That works on a finished message only: move the keyboard to one of yours or the builder's.
+This message isn't saved yet, so it can't have its own window. Try again once the build has saved it.
+{project} isn't open. Open it to see this message here again.
+This message is no longer in the conversation.
 This message isn't saved yet, so it can't be starred. Try again once the build has saved it.
 Problems
 Show your messages

@@ -174,7 +174,7 @@ fn toolbar(ui: &mut Ui, rect: egui::Rect, id: Id, look: &mut Look, run: &Rebuild
         ui.spacing_mut().item_spacing.x = gap;
         ui.add_space(edge);
         if pop_out {
-            let r = icons::button(ui, "external-link", BUTTON, false, "Open in its own window");
+            let r = icons::button(ui, crate::icons::Meaning::OwnWindow.icon(), BUTTON, false, "Open in its own window");
             popped = r.clicked();
             focused |= r.has_focus();
         }

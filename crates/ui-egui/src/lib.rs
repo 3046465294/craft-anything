@@ -36,6 +36,8 @@ pub mod make_estimate;
 pub mod manage;
 #[cfg(target_os = "macos")]
 pub mod menu;
+pub mod message_actions;
+pub mod message_window;
 pub mod model_pick;
 pub mod motion;
 pub mod needs_you;
@@ -154,6 +156,7 @@ pub const USED_ICONS: &[&str] = &[
     "pause",
     "pencil",
     "pencil-line",
+    "picture-in-picture-2",
     "play",
     "plus",
     "puzzle",
@@ -753,6 +756,8 @@ pub struct CraftApp {
     pub asked: std::collections::HashMap<PathBuf, Vec<just_ask::Asked>>,
     /// Builds whose activity has a window of its own ([`activity_box::windows`]).
     pub activity_windows: Vec<activity_box::PoppedOut>,
+    /// Messages with a window of their own ([`message_window::windows`]).
+    pub message_windows: Vec<message_window::MessageWindow>,
     /// Every project's pinned builds, and whether they're running (read by `refresh_pins`).
     pub pins: Vec<pins::PinRow>,
     pub pinned_copy_bytes: Option<u64>,
@@ -982,6 +987,7 @@ impl CraftApp {
             pinned_copy_bytes: None,
             asked: Default::default(),
             activity_windows: Vec::new(),
+            message_windows: Vec::new(),
             pins_read_at: None,
             open_url: None,
             thumbs: Default::default(),
@@ -2972,6 +2978,7 @@ impl CraftApp {
         home::modals(self, &ctx);
         keys::overlay(self, &ctx);
         activity_box::windows(self, &ctx);
+        message_window::windows(self, &ctx);
         self.toasts(&ctx);
         widgets::text_focus_ring(&ctx);
         widgets::text_box_menu(&ctx);
@@ -3115,6 +3122,8 @@ impl CraftApp {
             } else if egui::Popup::is_any_open(ctx) {
                 // A menu or list closes on this Esc by itself (and the project's More menu gives
                 // the keyboard back to its button); the screen under it stays.
+            } else if message_window::close_top(self, ctx) {
+                // A message's window drawn inside this one (no windows of its own here) goes.
             } else if self.state.keys.find.is_some() && self.state.screen == Screen::Project {
                 // The find bar goes, and the keyboard goes back to what had it.
                 find::close(self, ctx);

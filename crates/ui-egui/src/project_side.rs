@@ -1,5 +1,5 @@
-//! A project's side panel (R2.14), in two tabs, and in Advanced mode a third: the conversation's
-//! outline (`crate::outline`).
+//! A project's side panel (R2.14), in tabs: Overview, Checks and the starred messages
+//! (`crate::stars`), and in Advanced mode the conversation's outline (`crate::outline`).
 //!
 //! **Overview**: the four steps as a stepper with one line on what is happening now, how long this
 //! build has run, and a warning when the builder has said nothing for a while; the likeness, large,
@@ -51,16 +51,17 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     ui.add_space(theme::space::XS);
     // The outline is Advanced mode's: in Simple mode its tab isn't there, and the panel shows the
     // Overview in its place.
-    let tabs = tabs(app.beginner());
+    let tabs: Vec<_> = TABS.into_iter().filter(|(tab, _)| *tab != SideTab::Outline || !app.beginner()).collect();
     if !tabs.iter().any(|(x, _)| *x == app.state.side_tab) {
         app.state.side_tab = SideTab::Overview;
     }
-    tab_row(ui, tabs, &mut app.state.side_tab);
+    tab_row(ui, &tabs, &mut app.state.side_tab);
     ui.add_space(theme::space::LG);
     match app.state.side_tab {
         SideTab::Overview => overview(app, ui, ws),
         SideTab::Checks => checks(app, ui, ws),
         SideTab::Outline => crate::outline::show(app, ui, ws),
+        SideTab::Starred => crate::stars::show(app, ui, ws),
     }
     ui.add_space(theme::space::LG);
 }
@@ -76,13 +77,9 @@ pub(crate) fn load_rounds(app: &mut CraftApp, ws: &Workspace) {
 
 // ---- tabs -------------------------------------------------------------------------------------
 
-/// Every tab, in order: the outline is the last, and Advanced mode's only.
-const TABS: [(SideTab, &str); 3] = [(SideTab::Overview, "gauge"), (SideTab::Checks, "list-checks"), (SideTab::Outline, Meaning::Outline.icon())];
-
-/// The tabs shown in this mode.
-fn tabs(simple: bool) -> &'static [(SideTab, &'static str)] {
-    if simple { &TABS[..2] } else { &TABS }
-}
+/// Every tab, in order, as their keys number them. The outline is Advanced mode's only.
+const TABS: [(SideTab, &str); 4] =
+    [(SideTab::Overview, "gauge"), (SideTab::Checks, "list-checks"), (SideTab::Outline, Meaning::Outline.icon()), (SideTab::Starred, Meaning::Star.icon())];
 
 /// A tab's name, translated.
 fn tab_name(tab: SideTab) -> String {
@@ -90,17 +87,13 @@ fn tab_name(tab: SideTab) -> String {
         SideTab::Overview => tr("Overview"),
         SideTab::Checks => tr("Checks"),
         SideTab::Outline => tr("Outline"),
+        SideTab::Starred => tr("Starred"),
     }
-}
-
-/// The id of a tab, to give it the keyboard.
-fn tab_id(i: usize) -> Id {
-    Id::unique(("side-tab", i))
 }
 
 /// The id of `tab`'s tab: where the keyboard lands in the side panel (`crate::keys`).
 pub(crate) fn tab_focus_id(tab: SideTab) -> Id {
-    tab_id(TABS.iter().position(|(x, _)| *x == tab).unwrap_or_default())
+    Id::unique(("side-tab", tab))
 }
 
 /// The command that shows `tab`, whose keys its tooltip gives.
@@ -109,6 +102,7 @@ fn tab_command(tab: SideTab) -> crate::palette::AppCommand {
         SideTab::Overview => crate::palette::AppCommand::SideOverview,
         SideTab::Checks => crate::palette::AppCommand::SideChecks,
         SideTab::Outline => crate::palette::AppCommand::SideOutline,
+        SideTab::Starred => crate::palette::AppCommand::SideStarred,
     }
 }
 
@@ -121,16 +115,25 @@ pub(crate) enum TabForm {
     Icon,
 }
 
-/// The form the tabs take in segments `seg_w` wide, given the widest name: words are kept over
-/// icons, so the icon goes first and the word only when even it alone doesn't fit.
-pub(crate) fn tab_form(widest: f32, seg_w: f32) -> TabForm {
+/// The form the tabs take in a row `room` wide, and how wide each one is, given their names'
+/// widths. Words are kept over icons, so the icon goes first and the word only when even it alone
+/// doesn't fit; and the words over tabs of one width, so where four words don't fit four equal
+/// tabs, each tab is as wide as its word needs.
+pub(crate) fn tab_forms(names: &[f32], room: f32) -> (TabForm, Vec<f32>) {
+    let n = names.len().max(1) as f32;
+    let equal = vec![room / n; names.len()];
+    let widest = names.iter().copied().fold(0.0, f32::max);
     // A word alone keeps a small margin each side; beside its icon, a wider one.
-    if widest <= seg_w - 2.0 * theme::space::SM - theme::icon::SM - theme::space::XS {
-        TabForm::IconAndWord
-    } else if widest <= seg_w - 2.0 * theme::space::XS {
-        TabForm::Word
+    let word_pad = 2.0 * theme::space::XS;
+    let left = room - names.iter().sum::<f32>() - n * word_pad;
+    if widest <= room / n - 2.0 * theme::space::SM - theme::icon::SM - theme::space::XS {
+        (TabForm::IconAndWord, equal)
+    } else if widest <= room / n - word_pad {
+        (TabForm::Word, equal)
+    } else if left >= 0.0 {
+        (TabForm::Word, names.iter().map(|w| w + word_pad + left / n).collect())
     } else {
-        TabForm::Icon
+        (TabForm::Icon, equal)
     }
 }
 
@@ -145,17 +148,28 @@ fn tab_row(ui: &mut Ui, tabs: &[(SideTab, &'static str)], tab: &mut SideTab) {
     let list = ui.scope_builder(egui::UiBuilder::new().id_salt("side-tabs"), |ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         ui.painter().add(widgets::segment_track(ui, rect, 1.0));
-        let seg_w = (rect.width() - 2.0 * pad) / tabs.len() as f32;
         let ink = Tokens::get(ui.ctx()).text;
-        let widest = tabs.iter().map(|(which, _)| widgets::label_galley(ui, &tab_name(*which), size.text(), ink).size().x).fold(0.0, f32::max);
-        // Simple mode's two tabs keep the one form they always had.
-        let form = if tabs.len() < TABS.len() { TabForm::IconAndWord } else { tab_form(widest, seg_w) };
-        let slid = ui.ctx().animate_value_with_time(Id::unique("side-tab-card"), at as f32 * seg_w, motion::duration(ui.ctx(), Motion::Segment));
-        let card = Rect::from_min_size(pos2(rect.left() + pad + slid, rect.top() + pad), vec2(seg_w, height - 2.0 * pad));
+        let room = rect.width() - 2.0 * pad;
+        let measured = |text: f32| {
+            let names: Vec<f32> = tabs.iter().map(|(which, _)| widgets::label_galley(ui, &tab_name(*which), text, ink).size().x).collect();
+            tab_forms(&names, room)
+        };
+        // Smaller words before none.
+        let (mut text, (mut form, mut widths)) = (size.text(), measured(size.text()));
+        if form == TabForm::Icon {
+            text = ControlSize::Small.text();
+            (form, widths) = measured(text);
+        }
+        let before = |i: usize| widths.iter().take(i).sum::<f32>();
+        let width_of = |i: usize| widths.get(i).copied().unwrap_or_default();
+        let slide = motion::duration(ui.ctx(), Motion::Segment);
+        let slid = ui.ctx().animate_value_with_time(Id::unique("side-tab-card"), before(at), slide);
+        let card_w = ui.ctx().animate_value_with_time(Id::unique("side-tab-card-width"), width_of(at), slide);
+        let card = Rect::from_min_size(pos2(rect.left() + pad + slid, rect.top() + pad), vec2(card_w, height - 2.0 * pad));
         ui.painter().add(widgets::segment_card(ui, card, 1.0));
         for (i, (which, glyph)) in tabs.iter().enumerate() {
-            let seg = Rect::from_min_size(pos2(rect.left() + pad + i as f32 * seg_w, rect.top() + pad), vec2(seg_w, height - 2.0 * pad));
-            let resp = ui.interact(seg, tab_id(i), Sense::click());
+            let seg = Rect::from_min_size(pos2(rect.left() + pad + before(i), rect.top() + pad), vec2(width_of(i), height - 2.0 * pad));
+            let resp = ui.interact(seg, tab_focus_id(*which), Sense::click());
             let name = tab_name(*which);
             let on = i == at;
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, &name));
@@ -164,7 +178,7 @@ fn tab_row(ui: &mut Ui, tabs: &[(SideTab, &'static str)], tab: &mut SideTab) {
             let ink = widgets::segment_ink(ui, &resp, on);
             match form {
                 TabForm::IconAndWord | TabForm::Word => {
-                    let g = widgets::label_galley(ui, &name, size.text(), ink);
+                    let g = widgets::label_galley(ui, &name, text, ink);
                     let lead = if form == TabForm::IconAndWord { icon + theme::space::XS } else { 0.0 };
                     let content = lead + g.size().x;
                     let left = seg.center().x - content.min(seg.width()) / 2.0;
@@ -204,7 +218,7 @@ fn tab_row(ui: &mut Ui, tabs: &[(SideTab, &'static str)], tab: &mut SideTab) {
                 });
                 if let Some(to) = to {
                     picked = Some(to);
-                    ui.memory_mut(|m| m.request_focus(tab_id(to)));
+                    ui.memory_mut(|m| m.request_focus(tab_focus_id(tabs[to].0)));
                 }
             }
         }
