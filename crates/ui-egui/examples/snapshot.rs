@@ -747,7 +747,15 @@ fn main() {
         a
     };
     if want("zz-more-menu-open") {
-        render_then(&out, "zz-more-menu-open", w, h, scale, finished_site, |harness| {
+        // The builder has worked on it, so its conversation can start again.
+        let worked_on = || {
+            let mut a = finished_site();
+            if let Some(ws) = a.workspace.as_mut() {
+                ws.manifest.last_reply = "Your version is ready.".into();
+            }
+            a
+        };
+        render_then(&out, "zz-more-menu-open", w, h, scale, worked_on, |harness| {
             use egui_kittest::kittest::Queryable as _;
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "More").click();
             harness.step();

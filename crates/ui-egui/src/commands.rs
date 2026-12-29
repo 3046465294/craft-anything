@@ -192,6 +192,16 @@ pub static COMMANDS: &[Command] = &[
     cmd!("duplicate_project", DuplicateProject, "Duplicate this project", Some("Duplicate"), crate::icons::Meaning::Duplicate.icon(), &[], Project, Project),
     cmd!("project_limits", ProjectLimits, "This project's build limits…", Some("Build limits…"), "gauge", &[], Project, Project),
     cmd!("export_build_report", ExportBuildReport, "Export this project's build report", Some("Export a build report"), "download", &[], Project, Project),
+    cmd!(
+        "fresh_conversation",
+        FreshConversation,
+        "New conversation for this project",
+        Some("Start a new builder conversation"),
+        "message-square",
+        &[],
+        Project,
+        Project
+    ),
     cmd!("delete_project", DeleteProject, "Delete this project…", Some("Delete…"), crate::icons::Meaning::Delete.icon(), &[], Project, Project),
 ];
 

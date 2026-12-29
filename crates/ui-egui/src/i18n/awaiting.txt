@@ -321,7 +321,7 @@ You decide: {q}
 Build limits…
 More
 Open a project first.
-Rename, duplicate, build limits, build report or delete
+Rename, duplicate, build limits, build report, new conversation or delete
 Fold the side panel
 Show the side panel
 Sidebar width
@@ -601,3 +601,5 @@ The time includes any wait for your answers or approvals during those builds.
 Queued, but the build had already finished.
 Always
 What is asked
+New conversation for this project
+The builder hasn't worked on this project yet, so its first turn starts a new conversation anyway.

@@ -111,7 +111,7 @@ fn more(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, words: bool, size: Cont
     let id = egui::Id::unique(MORE_MENU);
     let was_open = egui::Popup::is_id_open(ui.ctx(), id);
     let button = if words { ui.add(more_widget(size)) } else { icons::button_box(ui, crate::icons::Meaning::More.icon(), size.height(), was_open, "More") };
-    let button = button.on_hover_text(tr("Rename, duplicate, build limits, build report or delete"));
+    let button = button.on_hover_text(tr("Rename, duplicate, build limits, build report, new conversation or delete"));
     let by_keys = button.clicked() && !button.clicked_by(egui::PointerButton::Primary);
     let busy = app.runs.is_busy(&ws.root);
     let mut picked: Option<(AppCommand, bool)> = None;
@@ -136,6 +136,21 @@ fn more(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, words: bool, size: Cont
             }
             if r.clicked() {
                 picked = Some((command, !r.clicked_by(egui::PointerButton::Primary)));
+                ui.close();
+            }
+        }
+        // For a project the builder has worked on, and not while it builds or waits to; once asked,
+        // it says so instead.
+        use crate::project::FreshConversation::{Asked, Ready};
+        let fresh = crate::project::fresh_conversation(app, ws);
+        if matches!(fresh, Ready | Asked) {
+            let (label, icon) = menu_entry(AppCommand::FreshConversation);
+            let label = if fresh == Asked { tr("The builder's next turn starts a new conversation.") } else { label };
+            let start = ui.add_enabled_ui(fresh == Ready, |ui| widgets::menu_action(ui, icon, &label, false)).inner.on_hover_text(tr(
+                "The builder's next turn starts fresh from the brief and what the project kept, instead of carrying the whole earlier conversation. Long builds cost much less this way.",
+            ));
+            if start.clicked() {
+                picked = Some((AppCommand::FreshConversation, !start.clicked_by(egui::PointerButton::Primary)));
                 ui.close();
             }
         }

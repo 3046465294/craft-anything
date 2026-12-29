@@ -42,6 +42,8 @@ pub enum AppCommand {
     DuplicateProject,
     ProjectLimits,
     ExportBuildReport,
+    /// The builder's next turn starts a new conversation.
+    FreshConversation,
     DeleteProject,
     /// The panes, as their tabs fold and show them (`crate::panes`).
     FoldSidebar,
@@ -375,9 +377,12 @@ pub(crate) fn run_app_command(app: &mut CraftApp, ctx: &egui::Context, c: AppCom
         AppCommand::NeedsYou if commands::on_project(app) => app.state.focus_needs_you = true,
         AppCommand::NeedsYou => app.toast(tr("Nothing needs you right now."), false),
         AppCommand::QueueFollowUp => app.queue_follow_up(),
-        AppCommand::RenameProject | AppCommand::DuplicateProject | AppCommand::ProjectLimits | AppCommand::ExportBuildReport | AppCommand::DeleteProject => {
-            project_command(app, c)
-        }
+        AppCommand::RenameProject
+        | AppCommand::DuplicateProject
+        | AppCommand::ProjectLimits
+        | AppCommand::ExportBuildReport
+        | AppCommand::FreshConversation
+        | AppCommand::DeleteProject => project_command(app, c),
         AppCommand::FoldSidebar | AppCommand::ShowSidebar => panes::set_open(app, Pane::Sidebar, c == AppCommand::ShowSidebar),
         // The side panel is a project's: away from one there is nothing to show (said above).
         AppCommand::FoldSidePanel | AppCommand::ShowSidePanel => panes::set_open(app, Pane::Side, c == AppCommand::ShowSidePanel),
@@ -386,8 +391,9 @@ pub(crate) fn run_app_command(app: &mut CraftApp, ctx: &egui::Context, c: AppCom
 
 /// One of the open project's rare actions. Each goes through its tool, as the CLI and MCP do:
 /// rename (project_rename) and delete (project_delete) ask first, the limits open their dialog
-/// (project_build_budget, project_command_limit), duplicate (project_duplicate) and the build
-/// report (project_report_export) run at once.
+/// (project_build_budget, project_command_limit), duplicate (project_duplicate), the build report
+/// (project_report_export) and a new builder conversation (rebuild_conversation_restart) run at
+/// once.
 fn project_command(app: &mut CraftApp, c: AppCommand) {
     let Some(root) = app.workspace.as_ref().filter(|_| app.state.screen == Screen::Project).map(|w| w.root.clone()) else {
         return app.toast(tr("Open a project first."), true);
@@ -397,6 +403,7 @@ fn project_command(app: &mut CraftApp, c: AppCommand) {
         AppCommand::DuplicateProject => app.duplicate_project(&root),
         AppCommand::ProjectLimits => app.state.modal = Some(crate::state::Modal::Limits(root)),
         AppCommand::ExportBuildReport => app.export_build_report(&root),
+        AppCommand::FreshConversation => crate::project::start_fresh_conversation(app, &root),
         // Never one that's building: `delete_project` refuses it too, so the dialog isn't opened
         // to fail.
         AppCommand::DeleteProject if app.runs.is_busy(&root) => app.toast(tr("Pause the build first, then delete the project."), true),
