@@ -245,7 +245,7 @@ The answer ended with an error.
 A build {builder} is already running keeps the limit it started with; a change here applies from the next build.
 Show the card
 Craft Anything counts only builds it bills to an API key itself, so {builder}'s builds aren't counted against a spending limit.
-{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit. When it can't be told whether it uses a key, a build asks first whether to go on without the limit.
+{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be told asks first whether to go on without this limit, or stops under Auto mode.
 An update is installing, so this build waits until it's done.
 This answer's cost isn't in the project's usage:
 Craft Anything {new} is available (you have {now}).
