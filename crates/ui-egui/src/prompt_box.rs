@@ -67,6 +67,8 @@ pub enum ViewportHeight {
     Pane(f32),
     PaneWithRowFloor(usize),
     Rows(usize),
+    /// Docked where every point counts: `min_rows` of text and no more, and slim padding.
+    Tight,
 }
 
 /// Going through earlier prompts: how far back (0 is what was being typed), and what the box
@@ -144,6 +146,8 @@ fn browse(ui: &mut Ui, id: egui::Id, text: &mut String, attachments: &[PathBuf],
 pub struct PromptOut {
     /// The height the text viewport actually used, excluding the rest of the box.
     pub text_height: f32,
+    /// The height the text viewport keeps however little room there is: its `min_rows`.
+    pub least_text_height: f32,
     /// Send was pressed (button or Enter) with something to send.
     pub send: bool,
     pub attach: bool,
@@ -174,16 +178,17 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
     // The 3:1 edge of any field; it eases to the focus colour as the box is typed in.
     let how = ui.ctx().animate_bool_with_time(id.with("focus-edge"), focused, crate::motion::duration(ui.ctx(), crate::motion::Motion::Hover));
     let stroke = egui::Stroke::new(1.0, crate::theme::mix(t.field_border, t.accent_ink, how));
-    let frame = egui::Frame::new().fill(t.field).stroke(stroke).corner_radius(t.r_lg()).shadow(t.shadow_sm).inner_margin(Margin {
-        left: 16,
-        right: 10,
-        top: 14,
-        bottom: 10,
-    });
+    let tight = matches!(b.viewport_height, ViewportHeight::Tight);
+    let (top, bottom) = if tight { (theme::space::XS as i8, theme::space::XS as i8) } else { (14, 10) };
+    let frame =
+        egui::Frame::new().fill(t.field).stroke(stroke).corner_radius(t.r_lg()).shadow(t.shadow_sm).inner_margin(Margin { left: 16, right: 10, top, bottom });
     // Stacked top to bottom whatever the caller's layout (it's often placed in a row).
     frame.show(ui, |ui| {
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(ui.available_width());
+            if tight {
+                ui.spacing_mut().item_spacing.y = theme::space::XXS;
+            }
             if !attachments.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     for (i, p) in attachments.iter().enumerate() {
@@ -272,7 +277,14 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
             // No "more below" fade: the frame after each keystroke the scroll area briefly
             // measures a few points of overflow, and the fade blinked over the line being typed.
             ui.spacing_mut().scroll.fade.strength = 0.0;
-            let height = text_viewport_height(line, b.min_rows, ui.clip_rect().height(), b.viewport_height, b.text_height_limit);
+            // A field is never lower than a control, so neither is the room for a single row of it.
+            let least = ui.spacing().interact_size.y;
+            let height = text_viewport_height(line, b.min_rows, ui.clip_rect().height(), b.viewport_height, b.text_height_limit).max(least);
+            if tight {
+                // Over a single line, a thumb as long as elsewhere would run past the box's edge.
+                let thumb = &mut ui.spacing_mut().scroll.handle_min_length;
+                *thumb = thumb.min(height / 2.0);
+            }
             // The feed leaves the box only as much room as it used last frame. Allow the scroll
             // area to claim more than that as the draft grows. It still shrinks to fit short drafts.
             let editor =
@@ -303,6 +315,7 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
             });
             // egui returns the viewport before auto-shrink applies the content height.
             out.text_height = viewport.content_size.y.min(viewport.inner_rect.height());
+            out.least_text_height = text_viewport_height(line, b.min_rows, 0.0, ViewportHeight::Tight, None).max(least);
             // A paste of a picture never reaches the text field: it's attached instead, when the box
             // has the focus or nothing else does.
             let pasted = b.attach.is_some() && crate::paste::picture_wanted(ui.ctx());
@@ -313,7 +326,9 @@ pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: Pro
             if text.trim_start().starts_with('/') && !text.trim().contains(' ') {
                 ui.label(RichText::new(format!("{} {}", tr("Commands:"), crate::slash::names())).size(theme::CAPTION).color(t.text_faint));
             }
-            ui.add_space(theme::space::XS);
+            if !tight {
+                ui.add_space(theme::space::XS);
+            }
             ui.horizontal(|ui| {
                 if let Some(tip) = b.attach
                     && icons::button(ui, "paperclip", theme::ControlSize::Medium, false, tip).clicked()
@@ -447,6 +462,7 @@ fn text_viewport_height(line: f32, min_rows: usize, pane_height: f32, height: Vi
         ViewportHeight::Pane(full_height) => (full_height * 0.4).max(theme::PROMPT_VIEWPORT_FLOOR),
         ViewportHeight::PaneWithRowFloor(rows) => tallest_text(line, rows, pane_height) + 4.0,
         ViewportHeight::Rows(rows) => line * rows as f32 + 4.0,
+        ViewportHeight::Tight => 0.0,
     };
     cap.min(limit.unwrap_or(f32::INFINITY)).max(line * min_rows as f32 + 4.0)
 }

@@ -1950,3 +1950,28 @@ also stood after the build's error, where the feed looks for the last item. A li
 is `Kind::Other` in `feed_view::kind` and `Part::Break` in `outline::part`, whatever `FeedItem` it
 is saved as. When a line is added to the feed, search for what reads `feed.last()`, the last `Step`
 or an item's time.
+
+**Choices at the end of what scrolls.** "Needs you" was one scrolling card capped at its share of
+the window, and it ended its view at a whole part of what it held. With a long file's Details open
+the first whole part was the title, so the region shrank to that and "Allow once" was far below;
+in the smallest window at 200% what was left was a sliver with nothing to press. What a person must
+press is pinned outside the part that scrolls. The caller asks how much height that needs
+(`needs_you::need`) before it shares out the page, gives it that or nothing, and what can give way
+(margins, the prompt box's second row) does so first. Test it with the longest content, opened, in
+the smallest window at 200%, asserting that each choice's rect is inside the region's.
+
+**A strip that takes clicks laid over a scroll bar.** The side panel's tab reached past its paint
+into the page, where the feed's bar is. A target wider than its paint is counted with its whole
+reach (`panes::side_tab_reach`) when the page beside it is laid out, and a test compares the two
+rects, not what is painted.
+
+**A child wider than its panel moves the panel's line.** A panel in egui takes the width its
+content ends up with, so a chat item set to the whole width inside a scroll area (which keeps room
+for its bar), and a tool's name that couldn't wrap, drew the console's dividing line over the pane
+beside it. Inside a scroll area use its own `available_width`, let long names wrap, and give a
+strip that takes all the width a limit when a button follows it.
+
+**A switch's track in a hover colour.** The Clean room switch's track used the pressed-button
+colour, which is made to be close to its surface: 2:1 on the dark bar and about 1:1 on the light
+one. A control's shape uses a token that is checked at 3:1 (`field_border`, `accent`), and the test
+checks it on the surface it is drawn on, in every state and both themes.

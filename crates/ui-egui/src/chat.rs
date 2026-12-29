@@ -273,7 +273,9 @@ fn history(app: &mut CraftApp, ui: &mut Ui, dense: bool, pad: f32, max_w: f32) {
         ui.horizontal(|ui| {
             ui.add_space(pad);
             ui.vertical(|ui| {
-                ui.set_width(max_w);
+                // Not under the scroll bar's room: wider, it widens the console's panel, whose
+                // dividing line then runs into the pane beside it.
+                ui.set_width(max_w.min(ui.available_width()));
                 if app.state.chat.is_empty() {
                     greeting(app, ui, dense);
                 }
@@ -548,7 +550,8 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
                 egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         icons::show(ui, icon, theme::icon::SM, col);
-                        ui.label(RichText::new(tool.replace('_', " ")).font(theme::mono(theme::CAPTION)).color(t.text_dim));
+                        // On more lines in a narrow console: whole on one, it widened the panel.
+                        ui.add(egui::Label::new(RichText::new(tool.replace('_', " ")).font(theme::mono(theme::CAPTION)).color(t.text_dim)).wrap());
                     });
                 });
                 if !summary.is_empty() {

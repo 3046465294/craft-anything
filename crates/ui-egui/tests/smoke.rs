@@ -763,6 +763,31 @@ fn the_workbench_centre_keeps_its_room_in_the_smallest_window() {
     }
 }
 
+/// The console under the workbench's centre keeps to its own width, at the usual size and in the
+/// smallest window: the button that hides it is beside its tabs, never over one, and its dividing
+/// line, which people drag, ends where the side panel starts.
+#[test]
+fn the_workbench_console_keeps_to_its_own_width() {
+    use egui::accesskit::Role;
+    for size in [egui::vec2(1280.0, 820.0), egui::vec2(760.0, 520.0)] {
+        let mut h = harness_sized(size, || {
+            let mut a = demo::app(demo::engine(Mode::Experienced, true));
+            demo::fill_workbench(&mut a);
+            a
+        });
+        h.run_steps(4);
+        let side = h.get_by_role_and_label(Role::Splitter, "Resize the side panel").rect();
+        let line = h.get_by_role_and_label(Role::Splitter, "Resize the console").rect();
+        assert!(line.right() <= side.right(), "the console's line {line:?} ends at the side panel {side:?}, {size:?}");
+        let hide = h.get_by_role_and_label(Role::Button, "Hide the console").rect();
+        assert!(hide.right() <= side.center().x, "the hide button {hide:?} is in the console, {size:?}");
+        for tab in ["Agent", "Jobs", "Log"] {
+            let r = h.get_by_role_and_label(Role::Button, tab).rect();
+            assert!(!overlap(r, hide), "{tab} {r:?} is clear of the hide button {hide:?}, {size:?}");
+        }
+    }
+}
+
 /// In the palette no row's title is drawn over its keys or its tag: at 100% and at 200% in the
 /// smallest window, for every command (the longest, and those with two-step keys, included) and
 /// tool. A title cut short keeps its whole words as its name and says them in its tooltip; the keys
@@ -10306,8 +10331,8 @@ mod outline_and_stars {
 /// At 200% a project's conversation and prompt box fit the page between the panes. In the smallest
 /// window and at 1440 x 900, both too narrow for the side panel beside the page, it is folded to
 /// its tab, and nothing of the conversation, what needs the person or the prompt box is under that
-/// tab or past the window: their words and controls (the prompt box's Send included) stay clear of
-/// where the tab takes a click, and their scroll bars of the tab itself. They ran under it, by
+/// tab or past the window: their words, controls (the prompt box's Send included) and scroll bars
+/// stay clear of where the tab takes a click. They ran under it, by
 /// their scroll bars' room and by a check card's title that didn't wrap, and while a build ran the
 /// prompt box's row (Pause, "Queue for after" and Send) did too. Checked while a project builds
 /// and with the demo project's cards.
@@ -10324,8 +10349,6 @@ fn a_project_page_fits_between_the_panes_at_200_percent() {
             .unwrap_or_else(|| panic!("{case}: the side panel is folded to its tab, \"Show the side panel\""))
             .rect();
         assert!(view.contains_rect(target), "{case}: the side panel is folded to its tab, at {target:?}");
-        // The tab as drawn: its target widened on the page's side.
-        let tab = egui::Rect::from_min_max(egui::pos2(target.right() - craft_anything_ui_egui::panes::TAB.x, target.top()), target.max);
         let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
         // Everything on the page under its bar: the conversation, "Needs you" and the prompt box.
         let parts: Vec<(Role, String, egui::Rect)> = h
@@ -10337,10 +10360,9 @@ fn a_project_page_fits_between_the_panes_at_200_percent() {
             assert!(parts.iter().any(|(_, name, _)| name == wanted), "{case}: {wanted} is on the page: {parts:?}");
         }
         for (role, name, r) in &parts {
-            let clear_of = if *role == Role::ScrollBar { tab } else { target };
             assert!(
-                r.right() <= clear_of.left() + 0.5 && r.right() <= view.right(),
-                "{case}: {role:?} {name} at {r:?} runs under the side panel's tab {clear_of:?}"
+                r.right() <= target.left() + 0.5 && r.right() <= view.right(),
+                "{case}: {role:?} {name} at {r:?} runs under the side panel's tab {target:?}"
             );
         }
     }
@@ -10369,6 +10391,73 @@ fn a_project_page_fits_between_the_panes_at_200_percent() {
         h.ctx.set_zoom_factor(2.0);
         h.run_steps(8);
         check(&mut h, &format!("the demo project, {size:?} at 2x"));
+    }
+}
+
+/// The side panel's tab and the project feed's scroll bar never share a point, at rest or with the
+/// bar widened under the pointer: beside the open panel, with it folded, in the smallest window and
+/// at 200%, in both themes. Dragging the bar level with the tab scrolls the feed and leaves the
+/// panel as it was; the bar ran a few points under the tab's target, which folded it.
+#[test]
+fn the_side_panels_tab_and_the_feeds_scroll_bar_keep_apart() {
+    use craft_anything_ui_egui::state::FeedItem;
+    use egui::accesskit::Role;
+    for (size, zoom, folded) in
+        [((1280.0, 820.0), 1.0, false), ((1280.0, 820.0), 1.0, true), ((760.0, 520.0), 1.0, true), ((760.0, 520.0), 2.0, true), ((1280.0, 820.0), 2.0, true)]
+    {
+        for light in [false, true] {
+            let case = format!("{size:?} at {zoom}x, folded {folded}, light {light}");
+            let mut h = harness_sized(egui::vec2(size.0, size.1), move || {
+                let mut a = demo::app(demo::engine(Mode::Beginner, true));
+                demo::fill_project(&mut a);
+                // Nothing waits, so the feed is tall enough to reach the tab's height.
+                a.state.feed.retain(|i| !matches!(i, FeedItem::Ask { answer: None, .. }));
+                a.facts.open_questions.clear();
+                a.state.side_folded = folded;
+                if light {
+                    a.settings.theme = "studio-light".into();
+                }
+                a
+            });
+            h.ctx.set_zoom_factor(zoom);
+            h.run_steps(SETTLE);
+            let label = pane_tab_label(h.state(), Pane::Side);
+            assert_eq!(label.starts_with("Show"), folded, "{case}: {label}");
+            let tab = h.get_by_role_and_label(Role::Button, &label).rect();
+            let bar = |h: &Harness<'static, CraftApp>| h.get_by_role_and_label(Role::ScrollBar, "Project feed").rect();
+            let at_rest = bar(&h);
+            assert!(at_rest.right() <= tab.left(), "{case}: the bar {at_rest:?} runs under the tab {tab:?}");
+            // The smallest window at 200% can leave the feed too short to drag its bar.
+            if at_rest.height() < 48.0 {
+                assert!(zoom > 1.0, "{case}: the feed is {at_rest:?}");
+                continue;
+            }
+            // As near the tab as the bar goes, and level with it where the feed is tall enough.
+            let at = egui::pos2(at_rest.right() - 1.0, tab.center().y.clamp(at_rest.top() + 4.0, at_rest.bottom() - 4.0));
+            h.hover_at(at);
+            h.run_steps(SETTLE);
+            let wide = bar(&h);
+            assert!(wide.right() <= tab.left(), "{case}: the widened bar {wide:?} runs under the tab {tab:?}");
+            // Where the feed's words are.
+            let scrolled = |h: &Harness<'static, CraftApp>| -> Vec<egui::Pos2> {
+                let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+                h.query_all_by(|n| n.role() == Role::Label && n.bounding_box().is_some())
+                    .map(|n| n.rect())
+                    .filter(|r| feed.intersects(*r))
+                    .map(|r| r.min)
+                    .collect()
+            };
+            let before = scrolled(&h);
+            let up = at - egui::vec2(0.0, 40.0);
+            h.drag_at(at);
+            h.run_steps(2);
+            h.hover_at(up);
+            h.run_steps(2);
+            h.drop_at(up);
+            h.run_steps(SETTLE);
+            assert_ne!(scrolled(&h), before, "{case}: dragging the bar scrolls the feed");
+            assert_eq!(pane_tab_label(h.state(), Pane::Side), label, "{case}: the panel stays as it was");
+        }
     }
 }
 
