@@ -763,6 +763,31 @@ fn the_workbench_centre_keeps_its_room_in_the_smallest_window() {
     }
 }
 
+/// The console under the workbench's centre keeps to its own width, at the usual size and in the
+/// smallest window: the button that hides it is beside its tabs, never over one, and its dividing
+/// line, which people drag, ends where the side panel starts.
+#[test]
+fn the_workbench_console_keeps_to_its_own_width() {
+    use egui::accesskit::Role;
+    for size in [egui::vec2(1280.0, 820.0), egui::vec2(760.0, 520.0)] {
+        let mut h = harness_sized(size, || {
+            let mut a = demo::app(demo::engine(Mode::Experienced, true));
+            demo::fill_workbench(&mut a);
+            a
+        });
+        h.run_steps(4);
+        let side = h.get_by_role_and_label(Role::Splitter, "Resize the side panel").rect();
+        let line = h.get_by_role_and_label(Role::Splitter, "Resize the console").rect();
+        assert!(line.right() <= side.right(), "the console's line {line:?} ends at the side panel {side:?}, {size:?}");
+        let hide = h.get_by_role_and_label(Role::Button, "Hide the console").rect();
+        assert!(hide.right() <= side.center().x, "the hide button {hide:?} is in the console, {size:?}");
+        for tab in ["Agent", "Jobs", "Log"] {
+            let r = h.get_by_role_and_label(Role::Button, tab).rect();
+            assert!(!overlap(r, hide), "{tab} {r:?} is clear of the hide button {hide:?}, {size:?}");
+        }
+    }
+}
+
 /// In the palette no row's title is drawn over its keys or its tag: at 100% and at 200% in the
 /// smallest window, for every command (the longest, and those with two-step keys, included) and
 /// tool. A title cut short keeps its whole words as its name and says them in its tooltip; the keys

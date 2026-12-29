@@ -1221,14 +1221,24 @@ fn bottom(app: &mut CraftApp, ui: &mut Ui, hideable: bool) {
             kinds.push(BottomTab::Raw);
         }
         let sel = kinds.iter().position(|k| *k == app.state.bottom).unwrap_or(0);
-        if let Some(i) = tab_strip(ui, &tabs, sel) {
+        // The tabs leave the button after them its room: with all of the width, it was drawn over
+        // the last tab in a narrow console.
+        let beside = if hideable { theme::ControlSize::Small.height() + ui.spacing().item_spacing.x } else { 0.0 };
+        let picked = ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - beside).max(0.0));
+            tab_strip(ui, &tabs, sel)
+        });
+        if let Some(i) = picked.inner {
             app.state.bottom = kinds.get(i).copied().unwrap_or_default();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if hideable && icons::button(ui, "chevron-down", theme::ControlSize::Small, false, "Hide the console").clicked() {
                 app.state.bottom_open = false;
             }
-            status_line(app, ui);
+            // In less room, nothing of it could be read.
+            if ui.available_width() >= theme::space::XXL {
+                status_line(app, ui);
+            }
         });
     });
     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, t.separator));
