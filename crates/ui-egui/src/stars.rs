@@ -39,6 +39,14 @@ impl Stars {
     pub fn forget(&mut self, root: &Path) {
         self.read.remove(root);
     }
+
+    /// [`Stars::forget`], for what another program may have changed. Not with a change on its way:
+    /// it is shown already, and they are read again once it is done.
+    pub(crate) fn read_again(&mut self, root: &Path) {
+        if !self.jobs.values().any(|(r, ..)| r == root) {
+            self.forget(root);
+        }
+    }
 }
 
 /// `root`'s starred item numbers: read when they aren't known (a small file, as the follow-ups and

@@ -842,6 +842,8 @@ impl CraftApp {
             return;
         }
         self.refresh_projects();
+        // The builder may have starred messages or saved selections.
+        finished.iter().for_each(|(end, _)| crate::selections::read_again(self, &end.root));
         // Projects whose queued request is being taken off the list to start now: the work isn't
         // done, so their end isn't told; the queued run's own end is (or this one's, if it doesn't
         // start: `follow_ups`).
@@ -4072,6 +4074,26 @@ mod tests {
         app.set_star(&id, false);
         settle(&mut app);
         assert!(stars::read(&a.root).unwrap().is_empty(), "tried again, not refused");
+    }
+
+    /// What the builder starred and saved as a selection while its project was open is known once
+    /// its build ends.
+    #[test]
+    fn stars_and_selections_are_read_again_when_the_build_ends() {
+        use craft_anything_engine::workspace::{selections, stars};
+        let (_d, ws, n) = crate::message_window::tests::project();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(ws.clone());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        settle_conversation(&mut app);
+        assert!(crate::stars::of(&mut app, &ws.root).is_empty() && crate::selections::of(&mut app, &ws.root).unwrap().is_empty());
+        stars::add(&ws, n[0]).unwrap();
+        selections::save(&ws, "The builder's", &n, craft_anything_engine::workspace::follow_ups::AddedBy::Agent).unwrap();
+        runs.finish(&ws.root);
+        app.poll_run();
+        assert_eq!((crate::stars::of(&mut app, &ws.root).len(), crate::selections::of(&mut app, &ws.root).unwrap().len()), (1, 1));
+        app.runs.stop_all();
     }
 
     /// A question saved in the project holds its queue also while its conversation is still being

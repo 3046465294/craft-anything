@@ -19,7 +19,7 @@ use craft_anything_engine::workspace::Workspace;
 use craft_anything_engine::workspace::selections::{MAX_MESSAGES, Selection};
 use egui::{Id, RichText, Ui};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The messages being selected.
 #[derive(Clone, Debug, Default)]
@@ -30,11 +30,13 @@ pub struct Selecting {
     pub ticked: HashSet<u64>,
     /// The last one ticked or not, where Shift+click starts from.
     anchor: Option<u64>,
-    /// The saved selection these came from (its id and name), which saving can change.
-    pub opened: Option<(u32, String)>,
+    /// The saved selection these came from, which saving can change ([`opened`] has it as it is
+    /// now).
+    pub opened: Option<u32>,
     /// The save on its way, until the ticks change: what is ticked is what it saves.
     pub(crate) saving: Option<u64>,
-    /// The name was asked for: the keyboard goes back to the bar once that dialog is gone.
+    /// The name was asked for, and nothing has had the keyboard since that dialog went: it goes
+    /// back to the bar, or, once they are saved, where [`close`] puts it.
     asked: bool,
     /// What had the keyboard when it started.
     from: Option<Id>,
@@ -52,7 +54,13 @@ fn count_words(n: usize) -> String {
     trf("{n} selected", &[("n", &n.to_string())])
 }
 
-fn begin(app: &mut CraftApp, ctx: &egui::Context, root: PathBuf, ticked: HashSet<u64>, opened: Option<(u32, String)>) {
+/// The saved selection being changed, as it is now: none when it was removed meanwhile.
+fn opened(app: &mut CraftApp) -> Option<Selection> {
+    let (root, id) = app.selecting.as_ref().and_then(|s| Some((s.root.clone(), s.opened?)))?;
+    selections::find(app, &root, id)
+}
+
+fn begin(app: &mut CraftApp, ctx: &egui::Context, root: PathBuf, ticked: HashSet<u64>, opened: Option<u32>) {
     let said = trf("Selecting messages: {n} selected", &[("n", &ticked.len().to_string())]);
     let anchor = ticked.iter().copied().next().filter(|_| ticked.len() == 1);
     app.selecting = Some(Selecting { root, ticked, anchor, opened, from: ctx.memory(|m| m.focused()), ..Default::default() });
@@ -66,16 +74,45 @@ fn stop(app: &mut CraftApp) {
     }
 }
 
+/// The message of `root`'s conversation the keyboard was last in, if it can be selected.
+fn last_message(app: &CraftApp, root: &Path) -> Option<FeedId> {
+    let id = app.outline.focused.as_ref().filter(|(r, _)| r == root).map(|(_, id)| id)?;
+    message_actions::find(&app.state.feed, id).filter(|item| message_actions::is_kept(item, id)).map(|_| id.clone())
+}
+
+/// Put the keyboard on the message it was last in, or back on what had it, or, with `anywhere`, in
+/// the conversation.
+fn give_back(app: &CraftApp, ctx: &egui::Context, s: &Selecting, anywhere: bool) {
+    let message = last_message(app, &s.root).map(|id| message_actions::select_id(&s.root, &id));
+    if let Some(to) = message.or(s.from).or_else(|| anywhere.then(crate::keys::feed_id)) {
+        ctx.memory_mut(|m| m.request_focus(to));
+    }
+}
+
 /// Stop selecting, from Esc or Cancel: the keyboard goes to the message it was last in, or back to
 /// what had it.
 pub(crate) fn close(app: &mut CraftApp, ctx: &egui::Context) {
-    let Some(s) = &app.selecting else { return };
-    let on_bar = ctx.memory(|m| m.focused()).map(|_| crate::keys::feed_id());
-    let message = app.outline.focused.as_ref().filter(|(root, _)| *root == s.root).map(|(root, id)| message_actions::select_id(root, id));
-    if let Some(to) = message.or(s.from).or(on_bar) {
-        ctx.memory_mut(|m| m.request_focus(to));
+    if let Some(s) = app.selecting.clone() {
+        // With nothing having had it (a pointer pressed Cancel), it isn't moved.
+        let on_bar = ctx.memory(|m| m.focused()).is_some();
+        give_back(app, ctx, &s, on_bar);
+        stop(app);
     }
-    stop(app);
+}
+
+/// The save with this job is done. Saved, selecting is over and the keyboard goes where [`close`]
+/// puts it, unless something took it meanwhile. Otherwise the messages stay ticked and can be
+/// saved again.
+pub(crate) fn save_done(app: &mut CraftApp, job: u64, saved: bool) {
+    let Some(s) = app.selecting.as_mut().filter(|s| s.saving == Some(job)) else { return };
+    if !saved {
+        s.saving = None;
+        return;
+    }
+    let Some(s) = app.selecting.take() else { return };
+    if let Some(ctx) = app.jobs.repaint_ctx().filter(|ctx| s.asked && ctx.memory(|m| m.focused()).is_none()).cloned() {
+        give_back(app, &ctx, &s, true);
+    }
 }
 
 /// Stop selecting once its conversation isn't the page's. Called on every frame.
@@ -101,29 +138,47 @@ pub(crate) fn toggle(app: &mut CraftApp, ctx: &egui::Context) {
         return stop(app);
     }
     let Some(root) = app.workspace.as_ref().map(|w| w.root.clone()) else { return };
-    let feed = &app.state.feed;
-    let first = app
-        .outline
-        .focused
-        .as_ref()
-        .filter(|(r, id)| *r == root && message_actions::find(feed, id).is_some_and(|item| message_actions::is_kept(item, id)))
-        .map(|(_, id)| id.clone());
+    let first = last_message(app, &root);
     let to = first.as_ref().map_or_else(crate::keys::feed_id, |id| message_actions::select_id(&root, id));
     begin(app, ctx, root, first.and_then(|id| id.number()).into_iter().collect(), None);
     ctx.memory_mut(|m| m.request_focus(to));
 }
 
-/// A saved selection's messages ticked where they are in the conversation, the first in view, to
-/// change them.
-pub(crate) fn show_saved(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, selection: &Selection) {
-    let wanted: HashSet<u64> = selection.messages.iter().copied().collect();
-    let here = numbers(&app.state.feed, &wanted);
+/// Saved selection `id`'s messages ticked where they are in the conversation, the first in view, to
+/// change them. Ticks that aren't saved aren't replaced: it says to save or cancel them first.
+pub(crate) fn show_saved(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, id: u32) {
+    // Read again: what is changed, and saved over, is the selection as it is now.
+    app.selections.forget(&ws.root);
+    if let Err(why) = selections::of(app, &ws.root) {
+        return app.toast(format!("{} {why}", tr("Selections couldn't be read:")), true);
+    }
+    let Some(selection) = selections::find(app, &ws.root, id) else {
+        return app.toast(tr("This selection was removed."), true);
+    };
+    let here = numbers(&app.state.feed, &selection.messages.iter().copied().collect());
     let first = app.state.feed.entries().find(|e| e.id.number() == here.first().copied()).map(|e| e.id);
     let Some(first) = first.filter(|_| !here.is_empty()) else {
-        return app.toast(tr("Its messages are no longer in the conversation."), true);
+        let why = if crate::project::reading_conversation(app, &ws.root) { still_reading() } else { tr("Its messages are no longer in the conversation.") };
+        return app.toast(why, true);
     };
-    begin(app, ctx, ws.root.clone(), here.into_iter().collect(), Some((selection.id, selection.name.clone())));
+    let here = here.into_iter().collect();
+    if unsaved(app, &here) {
+        return app.toast(tr("Save or cancel the messages you're selecting first."), true);
+    }
+    begin(app, ctx, ws.root.clone(), here, Some(id));
     crate::outline::go_to(app, &ws.root, first);
+}
+
+fn still_reading() -> String {
+    tr("The conversation is still being read. Try again in a moment.")
+}
+
+/// Whether ticking `next` instead would lose what is ticked: some messages, not the same ones and
+/// not those of the saved selection they came from.
+fn unsaved(app: &mut CraftApp, next: &HashSet<u64>) -> bool {
+    let Some(ticked) = app.selecting.as_ref().map(|s| s.ticked.clone()).filter(|t| !t.is_empty() && t != next) else { return false };
+    let saved = opened(app).map(|s| numbers(&app.state.feed, &s.messages.into_iter().collect()));
+    saved.is_none_or(|saved| saved.into_iter().collect::<HashSet<_>>() != ticked)
 }
 
 /// A message's Select button or checkbox was pressed, in `items`, the conversation being drawn.
@@ -163,11 +218,14 @@ fn numbers(feed: &Feed, wanted: &HashSet<u64>) -> Vec<u64> {
     feed.entries().filter(|e| message_actions::is_kept(e.item, &e.id)).filter_map(|e| e.id.number()).filter(|n| wanted.contains(n)).collect()
 }
 
-/// The numbers ticked, in the conversation's order; when there are none, says how to select some.
+/// The numbers ticked, in the conversation's order; when there are none, says how to select some,
+/// or that the conversation they are in is still being read.
 fn chosen(app: &mut CraftApp) -> Option<Vec<u64>> {
     let ticked = app.selecting.as_ref().map(|s| numbers(&app.state.feed, &s.ticked)).unwrap_or_default();
     if ticked.is_empty() {
-        app.toast(tr("Select messages first: point at one and press Select this message, or use the command Select messages."), true);
+        let reading = app.selecting.as_ref().is_some_and(|s| !s.ticked.is_empty() && crate::project::reading_conversation(app, &s.root));
+        let how = tr("Select messages first: point at one and press Select this message, or use the command Select messages.");
+        app.toast(if reading { still_reading() } else { how }, true);
         return None;
     }
     Some(ticked)
@@ -188,14 +246,18 @@ pub(crate) fn open_window(app: &mut CraftApp, ctx: &egui::Context) {
 }
 
 /// "Save the selected messages…": asks for a name, offering the first message's first words, or
-/// the name of the saved selection these came from.
+/// the name of the saved selection these came from. One save at a time.
 pub(crate) fn ask_name(app: &mut CraftApp) {
+    if app.selecting.as_ref().is_some_and(|s| s.saving.is_some()) {
+        return app.toast(tr("The selected messages are already being saved."), false);
+    }
     let Some(ticked) = chosen(app) else { return };
     let words = app.state.feed.entries().find(|e| e.id.number() == ticked.first().copied()).and_then(|e| message_actions::words(e.item));
     let first = words.map(|w| first_words(&w)).filter(|w| !w.is_empty()).unwrap_or_else(|| tr("Selection"));
+    let name = opened(app).map_or(first, |s| s.name);
     let Some(s) = app.selecting.as_mut() else { return };
-    app.state.rename_input = s.opened.as_ref().map_or(first, |(_, name)| name.clone());
     s.asked = true;
+    app.state.rename_input = name;
     app.state.modal = Some(Modal::SelectionSave);
 }
 
@@ -214,11 +276,12 @@ fn first_words(text: &str) -> String {
 /// Asks for the selection's name and saves it: a new one, or, for messages that came from a saved
 /// one, that one changed (or a new one beside it).
 pub fn save_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
+    let opened = opened(app).map(|s| s.id);
     let Some(s) = &app.selecting else {
         *close = true;
         return;
     };
-    let (root, opened) = (s.root.clone(), s.opened.as_ref().map(|(id, _)| *id));
+    let root = s.root.clone();
     let messages = numbers(&app.state.feed, &s.ticked);
     ui.label(theme::heading(tr("Save selection"), theme::SECTION));
     ui.label(RichText::new(selections::messages_words(messages.len())).color(Tokens::get(ui.ctx()).text_dim));
@@ -239,6 +302,12 @@ pub fn save_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
         if let Some(s) = app.selecting.as_mut() {
             s.saving = Some(job);
         }
+        // Whatever has the keyboard from here on is what the person moved it to.
+        ui.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
         *close = true;
     }
 }
@@ -275,12 +344,16 @@ const SHORTEN: [usize; 4] = [2, 1, 3, 0];
 /// The bar while messages are being selected: how many, the saved selection they came from, and
 /// what to do with them. In a narrow window its buttons keep only their icons, one after another.
 pub(crate) fn bar(app: &mut CraftApp, ui: &mut Ui, size: ControlSize) {
+    let opened = opened(app);
+    let free = ui.memory(|m| m.focused()).is_none();
     let Some(s) = app.selecting.as_mut() else { return };
     let n = s.ticked.len();
     let can_save = s.saving.is_none();
-    let opened = s.opened.clone();
-    let back = s.asked && app.state.modal.is_none();
-    s.asked &= !back;
+    // Once the dialog is gone; while it saves, the button can't take the keyboard yet.
+    let back = s.asked && app.state.modal.is_none() && can_save;
+    if app.state.modal.is_none() {
+        s.asked &= !can_save && free;
+    }
     let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing.x = theme::space::SM;
     let gap = theme::space::SM;
@@ -298,7 +371,7 @@ pub(crate) fn bar(app: &mut CraftApp, ui: &mut Ui, size: ControlSize) {
         ui.add(egui::Label::new(RichText::new(count_words(n)).font(theme::medium(size.text())).color(t.text)).extend().selectable(false));
         let room = (ui.available_width() - width(given_up) + gap).max(0.0);
         // The name only where a few letters of it fit.
-        if let Some((_, name)) = opened.filter(|_| room > ControlSize::Hero.height()) {
+        if let Some(Selection { name, .. }) = opened.filter(|_| room > ControlSize::Hero.height()) {
             let layout = egui::Layout::left_to_right(egui::Align::Center);
             ui.allocate_ui_with_layout(egui::vec2(room - gap, size.height()), layout, |ui| {
                 ui.set_min_width(room - gap);
@@ -332,6 +405,33 @@ pub(crate) fn bar(app: &mut CraftApp, ui: &mut Ui, size: ControlSize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command can't start a second save of the same messages while the first is on its way.
+    #[test]
+    fn a_save_on_its_way_is_not_started_again() {
+        let (_d, ws, n) = crate::message_window::tests::project();
+        let mut app = crate::message_window::tests::opened(&ws);
+        app.selecting = Some(Selecting { root: ws.root.clone(), ticked: n.into_iter().collect(), saving: Some(1), ..Default::default() });
+        ask_name(&mut app);
+        assert!(app.state.modal.is_none() && !app.state.toasts.is_empty(), "no second dialog, and it says why");
+        app.selecting.as_mut().unwrap().saving = None;
+        ask_name(&mut app);
+        assert_eq!(app.state.modal, Some(Modal::SelectionSave));
+    }
+
+    /// A selection shown while the project's conversation is still being read isn't said to have
+    /// lost its messages.
+    #[test]
+    fn showing_a_selection_before_the_conversation_is_read_says_to_wait() {
+        let (_d, ws, n) = crate::message_window::tests::project();
+        let saved = craft_anything_engine::workspace::selections::save(&ws, "Kept", &n, Default::default()).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.open_workspace(ws.clone());
+        assert!(crate::project::reading_conversation(&app, &ws.root));
+        show_saved(&mut app, &egui::Context::default(), &ws, saved.id);
+        assert!(app.selecting.is_none());
+        assert_eq!(app.state.toasts.last().map(|(t, _)| t.clone()), Some(still_reading()));
+    }
 
     /// A new selection's name is whole words of its first message, on one line, short enough to
     /// save, also where words aren't parted by spaces.

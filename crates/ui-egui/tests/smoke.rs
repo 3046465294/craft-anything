@@ -10865,6 +10865,163 @@ mod outline_and_stars {
         }
     }
 
+    /// A selection renamed while its messages are being changed keeps its new name when they are
+    /// saved over it.
+    #[test]
+    fn a_selection_renamed_while_it_is_changed_keeps_its_new_name() {
+        let (_d, ws) = project();
+        let was = selections::save(&ws, "Before", &[number(&ws, "Make a notes app")], AddedBy::Person).unwrap();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        saved_tab(&mut h);
+        click(&mut h, "Show in the conversation, to change it");
+        click(&mut h, "Rename this selection…");
+        h.state_mut().state.rename_input = "After".into();
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        assert!(wait(&mut h, |_| selections::read(&ws.root).unwrap()[0].name == "After"));
+        h.run_steps(SETTLE);
+        assert!(h.query_by_label("from After").is_some(), "the bar has its new name");
+        tick(&h, "Starting with the list.").click();
+        h.run_steps(SETTLE);
+        click(&mut h, "Save selection…");
+        assert_eq!(h.state().state.rename_input, "After", "and so has the dialog");
+        click(&mut h, "Update");
+        assert!(wait(&mut h, |app| app.selecting.is_none()), "saved");
+        let now = selections::read(&ws.root).unwrap();
+        assert_eq!((now.len(), now[0].id, now[0].name.as_str()), (1, was.id, "After"));
+        assert!(now[0].messages.len() > was.messages.len());
+    }
+
+    /// The button named `button` in the row of the selection named `name`.
+    fn row_button<'a>(h: &'a Harness<'static, CraftApp>, name: &str, button: &'a str) -> egui_kittest::Node<'a> {
+        let row = row_starting(h, name);
+        h.query_all_by_role_and_label(Role::Button, button).find(|n| row.contains_rect(n.rect())).expect("the row has the button")
+    }
+
+    /// Showing a selection to change it doesn't take the place of ticks that aren't saved: it says
+    /// to save or cancel them. Once they are gone, or when none was changed, it does.
+    #[test]
+    fn showing_a_selection_keeps_ticks_that_are_not_saved() {
+        const SHOW: &str = "Show in the conversation, to change it";
+        let (_d, ws) = project();
+        let (a, b) = (number(&ws, "Make a notes app"), number(&ws, "Starting with the list."));
+        selections::save(&ws, "Alpha", &[a], AddedBy::Person).unwrap();
+        selections::save(&ws, "Beta", &[b], AddedBy::Person).unwrap();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        saved_tab(&mut h);
+        let show = |h: &mut Harness<'static, CraftApp>, name: &str| {
+            row_button(h, name, SHOW).click();
+            h.run_steps(SETTLE);
+        };
+        let last = format!("Reply {}.", PAIRS - 1);
+        select(&mut h, &last);
+        show(&mut h, "Alpha");
+        assert_eq!(ticked(&h), Some(vec![number(&ws, &last)]), "what was ticked still is");
+        assert!(h.query_by_label_contains("Save or cancel the messages").is_some(), "it says why");
+        click(&mut h, "Cancel");
+        show(&mut h, "Alpha");
+        assert_eq!(ticked(&h), Some(vec![a]));
+        show(&mut h, "Beta");
+        assert_eq!(ticked(&h), Some(vec![b]), "nothing was changed in the first, so nothing is lost");
+        tick(&h, "Request 0").click();
+        h.run_steps(SETTLE);
+        let changed = Some(vec![b, number(&ws, "Request 0")]);
+        assert_eq!(ticked(&h), changed);
+        show(&mut h, "Alpha");
+        assert_eq!(ticked(&h), changed, "changed, and not saved");
+    }
+
+    /// What the CLI or an agent stars, saves or changes while the project is open shows when the
+    /// Saved tab is opened, and a selection shown to be changed has the messages it has by then.
+    #[test]
+    fn the_saved_tab_follows_changes_made_outside_the_app() {
+        let (_d, ws) = project();
+        let (a, b) = (number(&ws, "Make a notes app"), number(&ws, "Starting with the list."));
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        saved_tab(&mut h);
+        assert!(h.query_by_label_contains("None saved yet.").is_some());
+        h.get_by_role_and_label(Role::Tab, "Overview").click();
+        h.run_steps(SETTLE);
+        let saved = selections::save(&ws, "Outside", &[a], AddedBy::Agent).unwrap();
+        stars::add(&ws, b).unwrap();
+        saved_tab(&mut h);
+        row_starting(&h, "Outside, 1 message");
+        assert!(h.query_by_label_contains("No starred messages yet.").is_none(), "the star shows too");
+        selections::edit(&ws, saved.id, None, Some(&[a, b]), AddedBy::Agent).unwrap();
+        click(&mut h, "Show in the conversation, to change it");
+        assert_eq!(ticked(&h), Some(vec![a, b]), "as it is now, not as it was listed");
+    }
+
+    /// Saved from the keyboard, the keyboard goes to the message it was last in. When the save
+    /// fails it goes back to the button that asked, once that can be pressed again.
+    #[test]
+    fn the_keyboard_has_a_place_after_a_save_and_after_one_that_failed() {
+        let (_d, ws) = project();
+        let reply = format!("Reply {}.", PAIRS - 1);
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        action(&h, &reply, "Select this message").focus();
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        let save = |h: &mut Harness<'static, CraftApp>| {
+            h.get_by_role_and_label(Role::Button, "Save selection…").focus();
+            h.run_steps(2);
+            press(h, Key::Enter);
+            // Held, so the save is on its way while the next frames are drawn.
+            let lock = std::fs::File::create(ws.root.join("inbox/selections.lock")).unwrap();
+            lock.lock().unwrap();
+            press(h, Key::Enter);
+            assert!(h.state().state.modal.is_none());
+            lock
+        };
+        let file = ws.root.join(selections::SELECTIONS_FILE);
+        let lock = save(&mut h);
+        std::fs::write(&file, "{").unwrap();
+        drop(lock);
+        assert!(wait(&mut h, |app| app.state.toasts.iter().any(|(t, error)| *error && t.starts_with("The selection wasn't saved."))));
+        h.run_steps(SETTLE);
+        assert_eq!(ticked(&h).map(|t| t.len()), Some(1), "still ticked");
+        assert!(h.get_by_role_and_label(Role::Button, "Save selection…").is_focused(), "back to the button that asked");
+        std::fs::remove_file(&file).unwrap();
+        drop(save(&mut h));
+        assert!(wait(&mut h, |app| app.selecting.is_none()), "saved");
+        h.run_steps(SETTLE);
+        assert!(action(&h, &reply, "Select this message").is_focused(), "to the message it was last in");
+    }
+
+    /// However a selection's Rename and Remove dialogs are closed, the keyboard goes back to the
+    /// row's button that opened them.
+    #[test]
+    fn closing_a_selections_dialog_gives_the_keyboard_back_to_its_button() {
+        let (_d, ws) = project();
+        selections::save(&ws, "Kept", &[number(&ws, "Reply 1.")], AddedBy::Person).unwrap();
+        let mut h = open(&ws, Mode::Beginner, ROOMY);
+        saved_tab(&mut h);
+        for (button, keep) in [("Rename this selection…", "Cancel"), ("Remove this selection…", "Keep it")] {
+            for way in ["Esc", "a click outside", keep] {
+                h.get_by_role_and_label(Role::Button, button).focus();
+                h.run_steps(2);
+                press(&mut h, Key::Enter);
+                assert!(h.state().state.modal.is_some(), "{button}: it opened");
+                match way {
+                    "Esc" => press(&mut h, Key::Escape),
+                    "a click outside" => {
+                        let pos = h.ctx.content_rect().center_bottom() - egui::vec2(0.0, 40.0);
+                        h.event(Event::PointerMoved(pos));
+                        h.run_steps(1);
+                        for pressed in [true, false] {
+                            h.event(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                            h.run_steps(1);
+                        }
+                        h.run_steps(SETTLE);
+                    }
+                    name => click(&mut h, name),
+                }
+                assert!(h.state().state.modal.is_none(), "{button}: {way} closed it");
+                assert!(h.get_by_role_and_label(Role::Button, button).is_focused(), "{button}: {way}");
+            }
+        }
+    }
+
     /// Renaming and removing from the Saved tab: removing asks first, and keeping it changes nothing.
     #[test]
     fn a_selection_is_renamed_and_removed_from_the_saved_tab_after_asking() {
@@ -10912,7 +11069,7 @@ mod outline_and_stars {
                     .rect()
             };
             let copy = ["Copy", "Copy the selected messages"];
-            let all = [button(&["Save selection…"]), button(&copy), button(&["Cancel"])];
+            let all = [button(&["Save selection…"]), button(&copy), button(&["Open in its own window"]), button(&["Cancel"])];
             for r in all {
                 assert!(window.contains_rect(r) && r.bottom() <= feed.top() + 0.5, "{case}: {r:?} is over the conversation {feed:?} in {window:?}");
             }
