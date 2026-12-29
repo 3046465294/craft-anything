@@ -440,7 +440,8 @@ impl Arrivals {
 /// latest" shows.
 pub const JUMP_AWAY: f32 = 0.5;
 
-/// "Jump to latest", floating at the bottom of the feed's view `view`. True when it was used.
+/// "Jump to latest", at the bottom of `view`: the feed's view, which it floats over, or on a short
+/// page a row of its own under it. True when it was used.
 pub fn jump_button(ui: &mut Ui, view: Rect, id: egui::Id) -> egui::Response {
     let mut over =
         ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(view.shrink(theme::space::SM)).layout(egui::Layout::bottom_up(egui::Align::Center)));

@@ -11,7 +11,8 @@
 //! Its height is capped at [`SHARE`] of the centre pane; past that its own content scrolls, so the
 //! prompt box is never pushed out of the window. An open approval's choices don't scroll away: only
 //! what it asks does, between its title and its choices, and in the smallest window the prompt box
-//! and the entry's own margins give way for them ([`Need`]).
+//! and the entry's own margins give way for them ([`Need`]), as they do for a row of the open
+//! questions or the queued requests ([`quiet_need`]); the plan is a line in it then too.
 //!
 //! Nothing in it takes the keyboard by itself: what arrives is announced through a live region and
 //! reached with Tab, or with "Go to what needs you" in the command palette, and a choice acts only
@@ -346,6 +347,45 @@ pub fn need(ctx: &egui::Context, root: &std::path::Path, pending: &[Pending], wi
     }
 }
 
+/// What [`Need`] is with no request waiting: the quiet line and, with a list open under it (or
+/// `held` requests, whose "Send now" is under theirs), one row of it: a line of words and the
+/// buttons under it. `tight` is that in small controls; a longer row is reached by scrolling.
+pub fn quiet_need(
+    ctx: &egui::Context,
+    root: &std::path::Path,
+    open_questions: &[String],
+    queued: &[craft_anything_engine::workspace::follow_ups::FollowUp],
+    held: bool,
+) -> Need {
+    let listing = (!open_questions.is_empty() && unknowns_open(ctx, root)) || (!queued.is_empty() && (held || queue_open(ctx, root, queued)));
+    let line = quiet_margins() + quiet_line();
+    if !listing {
+        return Need { usual: line, tight: line };
+    }
+    let words = line + theme::leading(theme::BODY);
+    Need {
+        usual: words + widgets::control_height() + theme::space::SM + theme::space::XS * 2.0,
+        tight: words + theme::ControlSize::Small.height() + theme::space::XXS * 2.0,
+    }
+}
+
+/// The room in the quiet box, over and under its content.
+fn quiet_pad() -> egui::Margin {
+    // Slim: still about one row tall.
+    egui::Margin::symmetric(theme::space::SM as i8, theme::space::XXS as i8)
+}
+
+const QUIET_EDGE: f32 = 1.0;
+
+fn quiet_margins() -> f32 {
+    quiet_pad().sum().y + QUIET_EDGE * 2.0
+}
+
+/// The height of a quiet [`disclosure`] whose words fit on one line.
+fn quiet_line() -> f32 {
+    theme::leading(theme::SMALL).max(theme::icon::SM) + theme::space::XS * 2.0
+}
+
 /// How much of what an approval asks shows over its choices, at the least.
 fn least_body(tight: bool) -> f32 {
     if tight { theme::leading(theme::SMALL) } else { theme::leading(theme::BODY) * 3.0 }
@@ -561,19 +601,26 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
         // this region and not of the plan under it.
         let mut inner = ui.new_child(group(0.0));
         inner.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_size(top, Vec2::new(width, max_height))));
-        let quiet = egui::Frame::new()
-            .fill(t.raised)
-            .stroke(egui::Stroke::new(1.0, t.card_border))
-            .corner_radius(t.r_lg())
-            // Slim: still about one row tall.
-            .inner_margin(egui::Margin::symmetric(theme::space::SM as i8, theme::space::XXS as i8));
-        let room = (max_height - quiet.total_margin().sum().y).max(0.0);
+        let quiet = egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(QUIET_EDGE, t.card_border)).corner_radius(t.r_lg()).inner_margin(quiet_pad());
+        let room = (max_height - quiet_margins()).max(0.0);
+        // With too little height for a list as it usually is, small controls and slim gaps.
+        let (items, held) = queued.as_ref().map_or((&[][..], false), |q| (q.items, q.held.is_some()));
+        let tight = max_height + 0.5 < quiet_need(&ctx, root, open_questions, items, held).usual;
+        // It ends on a whole row, as it does with a request waiting.
+        let snap_id = key(root, "quiet-snap");
+        let shown_room = ctx.data(|d| d.get_temp::<f32>(snap_id)).filter(|s| *s <= room).unwrap_or(room);
+        let mut cuts: Vec<f32> = Vec::new();
         quiet.show(&mut inner, |ui| {
             ui.set_width(ui.available_width());
-            scroll(room).show(ui, |ui| {
+            if tight {
+                ui.spacing_mut().item_spacing.y = theme::space::XXS;
+                // A fade would dim the only rows that show; the bar says there is more.
+                ui.spacing_mut().scroll.fade.strength = 0.0;
+            }
+            let shown = scroll(shown_room).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if !open_questions.is_empty() {
-                    out.draft = unknowns(ui, root, open_questions, focus == Some(Focus::Unknowns), &mut Vec::new(), &t);
+                    out.draft = unknowns(ui, root, open_questions, focus == Some(Focus::Unknowns), tight, &mut cuts, &t);
                 }
                 if let Some(q) = &queued {
                     if !open_questions.is_empty() {
@@ -581,7 +628,7 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
                         widgets::divider(ui);
                         ui.add_space(theme::space::XS);
                     }
-                    out.queued = queued_requests(ui, root, q, focus == Some(Focus::Queued), &mut Vec::new(), &t);
+                    out.queued = queued_requests(ui, root, q, focus == Some(Focus::Queued), tight, &mut cuts, &t);
                 }
                 if !suggestions.is_empty() {
                     if !open_questions.is_empty() || queued.is_some() {
@@ -593,8 +640,28 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
                     out.draft = picked.request.or(out.draft.take());
                     out.put_away = picked.put_away;
                 }
+                // Where there's no height for it over the prompt box, as while a request waits.
+                if let Some(p) = &plan {
+                    ui.add_space(theme::space::XS);
+                    widgets::divider(ui);
+                    out.fold_plan = plan_line(ui, root, p, f32::INFINITY, &t);
+                }
                 bring_focus_into_view(ui);
+                ui.min_rect().top()
             });
+            // Measured from the top of its content, so scrolling doesn't change its height. Never the
+            // line alone when more is under it: a row taller than the room shows in part instead.
+            let least = theme::ControlSize::Small.height() * 2.0;
+            let whole = if shown.content_size.y > room + 0.5 {
+                cuts.iter().map(|y| y - shown.inner).filter(|h| *h >= least && *h <= room + 0.5).fold(0.0_f32, f32::max).min(room)
+            } else {
+                room
+            };
+            let whole = if whole > 0.0 { whole } else { room };
+            if (whole - shown_room).abs() > 0.5 {
+                ctx.data_mut(|d| d.insert_temp(snap_id, whole));
+                ctx.request_discard("the open questions or queued requests end on a whole row");
+            }
         });
         out.height = place(ui, &inner, top, width, max_height, root);
         return out;
@@ -692,14 +759,14 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
             if !open_questions.is_empty() {
                 ui.add_space(theme::space::SM);
                 widgets::divider(ui);
-                out.draft = unknowns(ui, root, open_questions, focus == Some(Focus::Unknowns), &mut cuts, &t);
+                out.draft = unknowns(ui, root, open_questions, focus == Some(Focus::Unknowns), false, &mut cuts, &t);
                 cuts.push(ui.min_rect().bottom());
             }
             // What the person already asked to come next, under what needs them now.
             if let Some(q) = &queued {
                 ui.add_space(theme::space::SM);
                 widgets::divider(ui);
-                out.queued = queued_requests(ui, root, q, focus == Some(Focus::Queued), &mut cuts, &t);
+                out.queued = queued_requests(ui, root, q, focus == Some(Focus::Queued), false, &mut cuts, &t);
                 cuts.push(ui.min_rect().bottom());
             }
             match reached {
@@ -1098,10 +1165,11 @@ pub fn feed_row(ui: &mut Ui, title: &str, approval: bool) -> egui::Response {
 /// The builder's open questions as one quiet line ("3 open questions") that opens in place
 /// ([`Motion::Fold`]) to the list: the first few, the rest behind "Show n more", each with
 /// "Answer" and "You decide", which write a note into the prompt box for the person to send.
-/// `focus`: the keyboard was asked to come to the line. Returns the words to add.
-fn unknowns(ui: &mut Ui, root: &std::path::Path, questions: &[String], focus: bool, cuts: &mut Vec<f32>, t: &Tokens) -> Option<String> {
-    let open_id = key(root, "unknowns-open");
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+/// `focus`: the keyboard was asked to come to the line. `tight`: small controls and slim gaps.
+/// Returns the words to add.
+fn unknowns(ui: &mut Ui, root: &std::path::Path, questions: &[String], focus: bool, tight: bool, cuts: &mut Vec<f32>, t: &Tokens) -> Option<String> {
+    let open_id = unknowns_open_id(root);
+    let open = unknowns_open(ui.ctx(), root);
     let words = if questions.len() == 1 { tr("1 open question") } else { trf("{n} open questions", &[("n", &questions.len().to_string())]) };
     let (head, _) = disclosure(ui, &words, open, Line::Quiet(Some(Meaning::Question.icon())), t);
     if focus {
@@ -1116,27 +1184,38 @@ fn unknowns(ui: &mut Ui, root: &std::path::Path, questions: &[String], focus: bo
             head.scroll_to_me(Some(egui::Align::TOP));
         }
     }
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let open = unknowns_open(ui.ctx(), root);
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), open_id.with("fold"), open);
     state.set_open(open);
     let mut out = None;
     cuts.push(head.rect.bottom());
-    state.show_body_unindented(ui, |ui| out = unknown_list(ui, root, questions, cuts, t));
+    state.show_body_unindented(ui, |ui| out = unknown_list(ui, root, questions, tight, cuts, t));
     out
+}
+
+fn unknowns_open_id(root: &std::path::Path) -> egui::Id {
+    key(root, "unknowns-open")
+}
+
+/// Whether the open questions' line is open.
+fn unknowns_open(ctx: &egui::Context, root: &std::path::Path) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(unknowns_open_id(root))).unwrap_or(false)
 }
 
 /// The open questions themselves, each with "Answer" and "You decide": their numbers in a column of
 /// their own, right-aligned, and everything else on one edge beside it, the edge of the words of
 /// the line above. `cuts`: where each row ends, so the region can end on a whole row.
-fn unknown_list(ui: &mut Ui, root: &std::path::Path, questions: &[String], cuts: &mut Vec<f32>, t: &Tokens) -> Option<String> {
-    ui.add_space(theme::space::XS);
+fn unknown_list(ui: &mut Ui, root: &std::path::Path, questions: &[String], tight: bool, cuts: &mut Vec<f32>, t: &Tokens) -> Option<String> {
+    if !tight {
+        ui.add_space(theme::space::XS);
+    }
     let widest = (1..=questions.len()).map(|n| number(ui, n, t).size().x).fold(0.0, f32::max);
     let gap = theme::space::SM;
     let mut column = ui.available_rect_before_wrap();
     column.min.x += (widest + gap).max(QUIET_LEAD);
     ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
-        ui.spacing_mut().item_spacing.y = theme::space::XS;
-        numbered_questions(ui, root, questions, column.left() - gap, cuts, t)
+        ui.spacing_mut().item_spacing.y = if tight { theme::space::XXS } else { theme::space::XS };
+        numbered_questions(ui, root, questions, column.left() - gap, tight, cuts, t)
     })
     .inner
 }
@@ -1148,9 +1227,24 @@ fn number(ui: &Ui, n: usize, t: &Tokens) -> std::sync::Arc<egui::Galley> {
 }
 
 /// [`unknown_list`]'s rows, in `ui`'s column; their numbers end at `numbers_right`, left of it.
-fn numbered_questions(ui: &mut Ui, root: &std::path::Path, questions: &[String], numbers_right: f32, cuts: &mut Vec<f32>, t: &Tokens) -> Option<String> {
+fn numbered_questions(
+    ui: &mut Ui,
+    root: &std::path::Path,
+    questions: &[String],
+    numbers_right: f32,
+    tight: bool,
+    cuts: &mut Vec<f32>,
+    t: &Tokens,
+) -> Option<String> {
     const SHOWN: usize = 5;
     let mut out = None;
+    let size = if tight { theme::ControlSize::Small } else { theme::ControlSize::Medium };
+    // Without their icons where the two don't fit on one line with them.
+    let answer_button = |icon| widgets::Button::new(widgets::ButtonKind::Secondary, "Answer").icon(icon).size(size);
+    let decide_button = |icon| widgets::Button::new(widgets::ButtonKind::Secondary, "You decide").icon(icon).size(size);
+    let (pencil, builder) = (Some("pencil"), Some(Meaning::BuilderDecides.icon()));
+    let both = answer_button(pencil).width(ui) + ui.spacing().item_spacing.x + decide_button(builder).width(ui);
+    let (pencil, builder) = if tight && both > ui.available_width() { (None, None) } else { (pencil, builder) };
     let mut row = |ui: &mut Ui, i: usize, q: &String, cuts: &mut Vec<f32>| {
         // More room over a question than between it and its buttons, so they read as its own.
         if i > 0 {
@@ -1158,6 +1252,11 @@ fn numbered_questions(ui: &mut Ui, root: &std::path::Path, questions: &[String],
         }
         ui.push_id(("open question", i), |ui| {
             let words = ui.add(egui::Label::new(RichText::new(q).line_height(Some(theme::leading(theme::BODY))).color(t.text)).wrap());
+            // With no height for the whole first question, the region ends on a line of its words.
+            if i == 0 {
+                let line = theme::leading(theme::BODY);
+                cuts.extend((1..=(words.rect.height() / line).round() as usize).map(|n| words.rect.top() + n as f32 * line));
+            }
             let number = number(ui, i + 1, t);
             ui.painter().galley(egui::pos2(numbers_right - number.size().x, words.rect.top()), number, t.text_dim);
             // The number is only painted, so it is said with the question. Screen readers name plain
@@ -1169,7 +1268,7 @@ fn numbered_questions(ui: &mut Ui, root: &std::path::Path, questions: &[String],
             });
             ui.horizontal_wrapped(|ui| {
                 // Named by the question too, so each one's buttons can be told apart.
-                let answer = widgets::secondary(ui, Some("pencil"), "Answer");
+                let answer = ui.add(answer_button(pencil));
                 ui.ctx().accesskit_node_builder(answer.id, |n| n.set_label(trf("Answer: {q}", &[("q", q)])));
                 if answer.clicked() {
                     // Ends in a space, so the answer is typed after it.
@@ -1178,7 +1277,7 @@ fn numbered_questions(ui: &mut Ui, root: &std::path::Path, questions: &[String],
                 // The engine has no command to leave one question to the builder: this writes the
                 // note asking it to, for the person to send, and says so.
                 let hint = tr("Writes a note to the builder in the box below; send it when ready.");
-                let decide = widgets::secondary(ui, Some(Meaning::BuilderDecides.icon()), "You decide");
+                let decide = ui.add(decide_button(builder));
                 ui.ctx().accesskit_node_builder(decide.id, |n| {
                     n.set_label(trf("You decide: {q}", &[("q", q)]));
                     n.set_description(hint.clone());
@@ -1230,14 +1329,14 @@ fn numbered_questions(ui: &mut Ui, root: &std::path::Path, questions: &[String],
 /// and Remove. When the person's wait for them, why, and "Send now", stay under the line, open or
 /// not. One an AI added is a suggestion: the line counts it, its row says so and has its own "Send
 /// now", and with nothing else queued the list starts open, so its words are read before it is
-/// sent. `focus`: the keyboard was asked to come to the line.
-fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool, cuts: &mut Vec<f32>, t: &Tokens) -> QueuedOut {
+/// sent. `focus`: the keyboard was asked to come to the line. `tight`: when they run is said under
+/// the list, so the line and a row show together.
+fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool, tight: bool, cuts: &mut Vec<f32>, t: &Tokens) -> QueuedOut {
     let mut out = QueuedOut::default();
-    let open_id = key(root, "queued-open");
+    let open_id = queue_open_id(root);
     let own = craft_anything_engine::workspace::follow_ups::first_of_person(q.items);
     let suggested = q.items.iter().filter(|f| !f.added_by.is_person()).count();
-    let only_suggested = suggested > 0 && own.is_none();
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(only_suggested);
+    let open = queue_open(ui.ctx(), root, q.items);
     let n = q.items.len().to_string();
     let words = if suggested == 0 {
         trf("Queued ({n})", &[("n", &n)])
@@ -1269,11 +1368,10 @@ fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool,
         });
         cuts.push(ui.min_rect().bottom());
     }
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(only_suggested);
+    let open = queue_open(ui.ctx(), root, q.items);
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), open_id.with("fold"), open);
     state.set_open(open);
-    state.show_body_unindented(ui, |ui| {
-        ui.add_space(theme::space::XS);
+    let when_they_run = |ui: &mut Ui| {
         if q.held.is_none() && own.is_some() {
             let when = if suggested == 0 {
                 tr("They run one at a time, the first when this build finishes.")
@@ -1283,12 +1381,31 @@ fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool,
             ui.add(egui::Label::new(RichText::new(when).size(theme::SMALL).color(t.text_dim)).wrap());
             ui.add_space(theme::space::XS);
         }
+    };
+    state.show_body_unindented(ui, |ui| {
+        if !tight {
+            ui.add_space(theme::space::XS);
+            when_they_run(ui);
+        }
         for item in q.items {
             ui.push_id(("queued request", item.id), |ui| queued_row(ui, item, q, &mut out, t));
             cuts.push(ui.min_rect().bottom());
         }
+        if tight {
+            when_they_run(ui);
+        }
     });
     out
+}
+
+fn queue_open_id(root: &std::path::Path) -> egui::Id {
+    key(root, "queued-open")
+}
+
+/// Whether the queued requests' line is open: from the start when an AI added all of them.
+fn queue_open(ctx: &egui::Context, root: &std::path::Path, items: &[craft_anything_engine::workspace::follow_ups::FollowUp]) -> bool {
+    let only_suggested = !items.is_empty() && items.iter().all(|f| !f.added_by.is_person());
+    ctx.data(|d| d.get_temp::<bool>(queue_open_id(root))).unwrap_or(only_suggested)
 }
 
 /// "Send now" for a queued request, saying which one it starts. Whether it was pressed.
@@ -2505,6 +2622,77 @@ mod page_tests {
             assert!(ends.iter().all(|x| (x - ends[0]).abs() < 0.5), "the numbers end on one line: {ends:?}, {case}");
             for line in ["Show fewer", "Answer and You decide write into your message; nothing is sent until you send it."] {
                 assert!((h.get_by_label(line).rect().left() - edge).abs() < 0.5, "{line} starts on the questions' edge, {case}");
+            }
+        }
+    }
+
+    /// Open questions alone, more than fit: the region ends under a question's buttons, never
+    /// through them, and scrolling it doesn't change its height.
+    #[test]
+    fn open_questions_alone_end_on_a_whole_row() {
+        for (size, zoom) in [((760.0, 520.0), 1.0), ((760.0, 560.0), 1.0), ((1280.0, 820.0), 2.0)] {
+            let case = format!("{size:?} at {zoom}x");
+            let mut h = page(size, zoom, Mode::Beginner, |a| {
+                answer_all(a);
+                a.facts.open_questions = (1..=5).map(|i| format!("Topic {i}?")).collect();
+            });
+            open_the_open_questions(&mut h);
+            let region = h.get_by_role_and_label(Role::Group, NAME).rect();
+            let ends: Vec<f32> = (1..=5).map(|i| h.get_by_label(&format!("Answer: Topic {i}?")).rect().bottom()).collect();
+            assert!(ends[4] > region.bottom(), "{case}: they don't all fit: {ends:?} in {region:?}");
+            let left = |end: &f32| region.bottom() - end;
+            assert!(ends.iter().any(|e| left(e) >= 0.0 && left(e) <= quiet_margins()), "{case}: {region:?} ends on none of {ends:?}");
+            h.get_by_label("Answer: Topic 5?").focus();
+            h.run_steps(8);
+            assert_eq!(h.get_by_role_and_label(Role::Group, NAME).rect(), region, "{case}: scrolled, it is as tall");
+            assert_eq!(inside(&h, "Answer: Topic 5?"), 1, "{case}: the keyboard brings a later one in");
+        }
+    }
+
+    /// In the smallest window at 200% the open questions' line shows whole, closed and open, with a
+    /// short question and both its buttons under it; a long question's buttons come into view with
+    /// the keyboard. A plan is a line there then. The prompt box stays in the window and a line of
+    /// the feed shows.
+    #[test]
+    fn open_questions_are_answered_in_the_smallest_window_at_200_percent() {
+        for planned in [false, true] {
+            for long in [false, true] {
+                let case = format!("long {long}, a plan {planned}");
+                let question =
+                    if long { "Should the wording of the sign-in page be kept as it is, or written again? ".repeat(3) } else { "Topic?".to_string() };
+                let q = question.clone();
+                let mut h = page((760.0, 520.0), 2.0, Mode::Beginner, move |a| {
+                    answer_all(a);
+                    if planned {
+                        with_plan(a);
+                    }
+                    a.facts.open_questions = vec![q.clone(), "Another?".into()];
+                });
+                let check = |h: &Harness<'static, CraftApp>, when: &str| {
+                    let window = h.ctx.content_rect();
+                    let send = h.get_by_label("Send (Enter)").rect();
+                    assert!(window.contains_rect(send), "{case}, {when}: Send {send:?} in {window:?}");
+                    let region = h.get_by_role_and_label(Role::Group, NAME).rect();
+                    assert!(region.bottom() <= send.top(), "{case}, {when}: {region:?} over Send {send:?}");
+                    let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+                    assert!(feed.height() >= theme::leading(theme::BODY), "{case}, {when}: a line of the feed {feed:?}");
+                };
+                assert_eq!(inside(&h, "2 open questions"), 1, "{case}: its line, closed");
+                check(&h, "closed");
+                open_the_open_questions(&mut h);
+                assert_eq!(inside(&h, "2 open questions"), 1, "{case}: its line, open");
+                check(&h, "open");
+                for button in ["Answer", "You decide"] {
+                    let name = format!("{button}: {question}");
+                    if !long {
+                        let (at, region) = (h.get_by_label(&name).rect(), h.get_by_role_and_label(Role::Group, NAME).rect());
+                        assert!(region.contains_rect(at), "{case}: {button} {at:?} shows under its question in {region:?}");
+                    }
+                    h.key_press(egui::Key::Tab);
+                    h.run_steps(8);
+                    assert_eq!(focused_label(&h), Some(name.clone()), "{case}: Tab reaches {button}");
+                    assert_eq!(inside(&h, &name), 1, "{case}: {button} is in view with the keyboard on it");
+                }
             }
         }
     }

@@ -1169,7 +1169,8 @@ fn main() {
 
 /// The builder's open questions, opened, under a short message and a long one: seven of them, one
 /// that wraps; the end of that list, with "Show 2 more"; the end of twelve, all shown; and the first
-/// again in the smallest window, at 200%, and in Advanced mode.
+/// again in the smallest window (also with the conversation scrolled back), at 200% (also with the
+/// keyboard on "Answer"), and in Advanced mode.
 fn open_questions_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn Fn(&str) -> bool) {
     use craft_anything_ui_egui::state::{FeedItem, UserItem};
     use egui::accesskit::Role;
@@ -1194,7 +1195,9 @@ fn open_questions_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want
         ("zz-open-questions-all", w, h, 1.0, Mode::Beginner, 12),
         ("zz-open-questions-smallest", 760.0, 520.0, 1.0, Mode::Beginner, 7),
         ("zz-open-questions-200", w, h, 2.0, Mode::Beginner, 12),
+        ("zz-open-questions-smallest-away", 760.0, 520.0, 1.0, Mode::Beginner, 7),
         ("zz-open-questions-smallest-200", 760.0, 520.0, 2.0, Mode::Beginner, 12),
+        ("zz-open-questions-smallest-200-answer", 760.0, 520.0, 2.0, Mode::Beginner, 12),
         ("zz-open-questions-advanced", w, h, 1.0, Mode::Experienced, 7),
     ] {
         if !want(name) {
@@ -1239,6 +1242,17 @@ fn open_questions_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want
                 press(h, "open questions");
                 if name.ends_with("-all") {
                     press(h, "Show 7 more");
+                }
+                if name.ends_with("-answer") {
+                    h.key_press(egui::Key::Tab);
+                    settle(h);
+                }
+                // The conversation scrolled to its start, with "Jump to latest".
+                if name.ends_with("-away") {
+                    h.get_by_role_and_label(Role::Group, "Conversation").focus();
+                    h.step();
+                    h.key_press(egui::Key::Home);
+                    settle(h);
                 }
                 if name.ends_with("-all") || name.ends_with("-more") {
                     if let Some(note) = h.query_by_label_contains("write into your message") {
@@ -2064,13 +2078,15 @@ fn side_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn Fn(
     }
     // Requests queued for after the build (R2.14): "Queue for after" beside Send while it builds;
     // two queued, the line closed, then open; held after a build that stopped before it was ready,
-    // with "Send now"; and the smallest window with the list open. Stand-in builds only.
-    for (name, width, height, queued, open, failed) in [
-        ("zz-queued-building", w, h, 0, false, false),
-        ("zz-queued-two", w, h, 2, false, false),
-        ("zz-queued-open", w, h, 2, true, false),
-        ("zz-queued-held-failed", w, h, 2, true, true),
-        ("zz-queued-smallest-open", 760.0, 520.0, 3, true, false),
+    // with "Send now"; and the smallest window with the list open, also at 200%. Stand-in builds only.
+    for (name, width, height, queued, open, failed, zoom) in [
+        ("zz-queued-building", w, h, 0, false, false, 1.0),
+        ("zz-queued-two", w, h, 2, false, false, 1.0),
+        ("zz-queued-open", w, h, 2, true, false, 1.0),
+        ("zz-queued-held-failed", w, h, 2, true, true, 1.0),
+        ("zz-queued-smallest-open", 760.0, 520.0, 3, true, false, 1.0),
+        ("zz-queued-smallest-200-open", 760.0, 520.0, 3, true, false, 2.0),
+        ("zz-queued-smallest-200-held", 760.0, 520.0, 3, true, true, 2.0),
     ] {
         use craft_anything_ai::rebuild::{RunEvent, RunOptions, RunSet, StandIns};
         use craft_anything_engine::workspace::follow_ups;
@@ -2105,6 +2121,7 @@ fn side_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn Fn(
                 if failed {
                     runs.send(&root, RunEvent::Finished { ok: false, message: "npm couldn't install react.".into(), paused: false });
                 }
+                harness.ctx.set_zoom_factor(zoom);
                 settle(harness);
                 if open
                     && let Some(line) =

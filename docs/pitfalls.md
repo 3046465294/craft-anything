@@ -1986,6 +1986,13 @@ press is pinned outside the part that scrolls. The caller asks how much height t
 (margins, the prompt box's second row) does so first. Test it with the longest content, opened, in
 the smallest window at 200%, asserting that each choice's rect is inside the region's.
 
+**A layout fix made for one of two paths that draw the same region.** "Needs you" draws a waiting
+request in one branch and open questions alone in another. Ending on a whole row and asking the page
+for the height it needs went into the first only, so the second still cut through its buttons and got
+17 points in the smallest window at 200%. When a region has more than one branch, fix and test each
+at that size. Before snapping to a row, also check what is left when the first row doesn't fit: with
+only the heading's end to snap to, the list shrank to its heading.
+
 **A strip that takes clicks laid over a scroll bar.** The side panel's tab reached past its paint
 into the page, where the feed's bar is. A target wider than its paint is counted with its whole
 reach (`panes::side_tab_reach`) when the page beside it is laid out, and a test compares the two
