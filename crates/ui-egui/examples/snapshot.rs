@@ -1714,6 +1714,33 @@ fn side_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn Fn(
             render_then(out, name, width, height, scale, app(ws, SideTab::Overview), settle);
         }
     }
+    // Queued requests an AI added (R2.14): alone, in the smallest window, and with the person's own.
+    for (name, width, height, own) in
+        [("zz-queued-suggested", w, h, false), ("zz-queued-suggested-smallest", 760.0, 520.0, false), ("zz-queued-suggested-and-own", w, h, true)]
+    {
+        use craft_anything_engine::workspace::follow_ups::{self, AddedBy};
+        if want(name)
+            && let Some(ws) = rounds_project(&out.join(format!("demo-{name}")), false)
+        {
+            let _ = follow_ups::add_by(&ws.root, "Replace the menu with one that opens on a tap", AddedBy::Agent);
+            if own {
+                let _ = follow_ups::add(&ws.root, "Add a contact form");
+            }
+            let make = app(ws.clone(), SideTab::Overview);
+            render_then(out, name, width, height, scale, make, move |harness| {
+                use egui_kittest::kittest::Queryable as _;
+                settle(harness);
+                if own {
+                    if let Some(line) =
+                        harness.query_by(|n| n.role() == egui::accesskit::Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Queued (")))
+                    {
+                        line.click();
+                    }
+                    harness.run_steps(12);
+                }
+            });
+        }
+    }
     // Requests queued for after the build (R2.14): "Queue for after" beside Send while it builds;
     // two queued, the line closed, then open; held after a build that stopped before it was ready,
     // with "Send now"; and the smallest window with the list open. Stand-in builds only.

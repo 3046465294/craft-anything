@@ -506,8 +506,8 @@ pub struct QueuedOut {
     pub edit: Option<u32>,
     /// Remove this one.
     pub remove: Option<u32>,
-    /// Send now: the first one starts.
-    pub send_now: bool,
+    /// Send now: this one starts.
+    pub send_now: Option<u32>,
 }
 
 /// What the region is drawn from.
@@ -1176,13 +1176,23 @@ fn unknown_list(ui: &mut Ui, root: &std::path::Path, questions: &[String], cuts:
 
 /// The requests lined up for after the build as one quiet line, "Queued (n)", that opens in place
 /// to the list: each one's first line (the whole request in its tooltip and its name), with Edit
-/// and Remove. When they wait for the person, why, and "Send now", stay under the line, open or
-/// not. `focus`: the keyboard was asked to come to the line.
+/// and Remove. When the person's wait for them, why, and "Send now", stay under the line, open or
+/// not. One an AI added is a suggestion: the line counts it, its row says so and has its own "Send
+/// now", and with nothing else queued the list starts open, so its words are read before it is
+/// sent. `focus`: the keyboard was asked to come to the line.
 fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool, cuts: &mut Vec<f32>, t: &Tokens) -> QueuedOut {
     let mut out = QueuedOut::default();
     let open_id = key(root, "queued-open");
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    let words = trf("Queued ({n})", &[("n", &q.items.len().to_string())]);
+    let own = craft_anything_engine::workspace::follow_ups::first_of_person(q.items);
+    let suggested = q.items.iter().filter(|f| !f.added_by.is_person()).count();
+    let only_suggested = suggested > 0 && own.is_none();
+    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(only_suggested);
+    let n = q.items.len().to_string();
+    let words = if suggested == 0 {
+        trf("Queued ({n})", &[("n", &n)])
+    } else {
+        trf("Queued ({n}), suggested by an AI: {suggested}", &[("n", &n), ("suggested", &suggested.to_string())])
+    };
     let (head, _) = disclosure(ui, &words, open, Line::Quiet(Meaning::Queue.icon()), t);
     if focus {
         head.request_focus();
@@ -1199,31 +1209,27 @@ fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool,
         ui.add(egui::Label::new(RichText::new(trf("The queued requests couldn't be read: {why}", &[("why", why)])).size(theme::SMALL).color(t.text)).wrap());
         cuts.push(ui.min_rect().bottom());
     }
-    if let (Some(why), Some(first)) = (&q.held, q.items.first()) {
+    if let (Some(why), Some(first)) = (&q.held, own) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(why).size(theme::SMALL).color(t.text_dim));
-            let send = ui.add_enabled(
-                !q.changing,
-                widgets::Button::new(widgets::ButtonKind::Secondary, "Send now").icon(Some(Meaning::Continue.icon())).size(theme::ControlSize::Small),
-            );
-            let what = crate::follow_ups::first_line(&first.text).to_string();
-            let hint = trf("Starts “{request}” now, as your next request.", &[("request", &what)]);
-            ui.ctx().accesskit_node_builder(send.id, |n| n.set_description(hint.clone()));
-            if send.on_hover_text(&hint).clicked() {
-                out.send_now = true;
+            if send_now(ui, first, q) {
+                out.send_now = Some(first.id);
             }
         });
         cuts.push(ui.min_rect().bottom());
     }
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(only_suggested);
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), open_id.with("fold"), open);
     state.set_open(open);
     state.show_body_unindented(ui, |ui| {
         ui.add_space(theme::space::XS);
-        if q.held.is_none() {
-            ui.add(
-                egui::Label::new(RichText::new(tr("They run one at a time, the first when this build finishes.")).size(theme::SMALL).color(t.text_dim)).wrap(),
-            );
+        if q.held.is_none() && own.is_some() {
+            let when = if suggested == 0 {
+                tr("They run one at a time, the first when this build finishes.")
+            } else {
+                tr("Yours run one at a time, the first when this build finishes.")
+            };
+            ui.add(egui::Label::new(RichText::new(when).size(theme::SMALL).color(t.text_dim)).wrap());
             ui.add_space(theme::space::XS);
         }
         for item in q.items {
@@ -1234,7 +1240,26 @@ fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool,
     out
 }
 
+/// "Send now" for a queued request, saying which one it starts. Whether it was pressed.
+fn send_now(ui: &mut Ui, item: &craft_anything_engine::workspace::follow_ups::FollowUp, q: &Queued) -> bool {
+    let send = ui.add_enabled(
+        !q.changing,
+        widgets::Button::new(widgets::ButtonKind::Secondary, "Send now").icon(Some(Meaning::Continue.icon())).size(theme::ControlSize::Small),
+    );
+    let request = [("request", crate::follow_ups::first_line(&item.text))];
+    let hint = trf("Starts “{request}” now, as your next request.", &request);
+    ui.ctx().accesskit_node_builder(send.id, |n| {
+        // Each suggestion has its own, told apart by its request.
+        if !item.added_by.is_person() {
+            n.set_label(trf("Send now: {request}", &request));
+        }
+        n.set_description(hint.clone());
+    });
+    send.on_hover_text(&hint).clicked()
+}
+
 /// One queued request: its first line, cut to the room left of its buttons, then Edit and Remove.
+/// One an AI added says so under them, with "Send now" once nothing is building.
 fn queued_row(ui: &mut Ui, item: &craft_anything_engine::workspace::follow_ups::FollowUp, q: &Queued, out: &mut QueuedOut, t: &Tokens) {
     let size = theme::ControlSize::Small;
     let button = |label: &'static str| widgets::Button::new(widgets::ButtonKind::Secondary, label).size(size);
@@ -1254,9 +1279,14 @@ fn queued_row(ui: &mut Ui, item: &craft_anything_engine::workspace::follow_ups::
                 )
             })
             .inner;
-        // The whole request, as written: in the tooltip and in its name.
-        let whole = item.text.clone();
-        ui.ctx().accesskit_node_builder(words.id, |n| n.set_label(whole.clone()));
+        // The whole request, as written: in the tooltip and in its name, which says who added it
+        // when that wasn't the person.
+        let whole = if item.added_by.is_person() { item.text.clone() } else { trf("Suggested by an AI: {request}", &[("request", &item.text)]) };
+        // Screen readers name plain text by its value, so the whole request goes there too.
+        ui.ctx().accesskit_node_builder(words.id, |n| {
+            n.set_label(whole.clone());
+            n.set_value(whole);
+        });
         words.on_hover_text(&item.text);
         let edit = ui.add(edit);
         let name = trf("Edit: {request}", &[("request", first)]);
@@ -1281,6 +1311,16 @@ fn queued_row(ui: &mut Ui, item: &craft_anything_engine::workspace::follow_ups::
             out.remove = Some(item.id);
         }
     });
+    if !item.added_by.is_person() {
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, Meaning::Suggestion.icon(), theme::icon::SM, t.text_dim);
+            let who = tr("Suggested by the builder or another program. It runs only if you send it.");
+            ui.label(RichText::new(who).size(theme::SMALL).color(t.text_dim));
+            if q.held.is_some() && send_now(ui, item, q) {
+                out.send_now = Some(item.id);
+            }
+        });
+    }
 }
 
 /// The risk as an icon and its words, or that there is none to give.

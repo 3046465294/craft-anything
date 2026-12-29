@@ -1965,8 +1965,8 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             if let Some(id) = out.queued.remove {
                 app.remove_follow_up(id);
             }
-            if out.queued.send_now {
-                app.send_follow_up_now();
+            if let Some(id) = out.queued.send_now {
+                app.send_follow_up_now(id);
             }
             // "Answer" and "You decide" write into the prompt box on the next frame: the prompt
             // box is drawn after this, and would take the Enter that pressed the button as its own.

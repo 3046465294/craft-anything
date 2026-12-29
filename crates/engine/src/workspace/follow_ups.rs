@@ -11,6 +11,11 @@
 //! lock ([`remove`]), so two windows or two processes can't both start it, and a start that didn't
 //! happen puts it back in front ([`put_back`]).
 //!
+//! Each says who added it ([`AddedBy`]). One an AI added (the builder, or another program through
+//! the MCP server) is a suggestion: it never starts by itself, since that would run a build nobody
+//! asked for and each could line up another; the person sends it, changes it or removes it. An AI
+//! can take off only what an AI added.
+//!
 //! Text only: a request with pictures or videos attached can't be lined up yet.
 
 use crate::versioned::{Step, upgrade};
@@ -33,8 +38,10 @@ pub const FOLLOW_UPS_VERSION: u32 = 1;
 const FIRST_VERSION: u32 = 1;
 const STEPS: &[Step<Value>] = &[];
 const _: () = assert!(FIRST_VERSION + STEPS.len() as u32 == FOLLOW_UPS_VERSION, "one step per follow-ups.json version");
-/// The most follow-ups a project keeps waiting.
+/// The most follow-ups of the person's a project keeps waiting.
 pub const MAX_FOLLOW_UPS: usize = 10;
+/// The most an AI may have waiting, apart from the person's, so it can't fill their list.
+pub const MAX_SUGGESTED_FOLLOW_UPS: usize = 3;
 /// The most characters one follow-up may have. The prompt box has no limit of its own; this is
 /// well past any request typed there.
 pub const MAX_FOLLOW_UP_CHARS: usize = 20_000;
@@ -51,6 +58,32 @@ pub struct FollowUp {
     pub text: String,
     /// When it was added, in milliseconds since the Unix epoch.
     pub added_ms: u64,
+    /// Who added it. Left out for the person's own, as in files saved before it was kept.
+    #[serde(default, skip_serializing_if = "AddedBy::is_person")]
+    pub added_by: AddedBy,
+}
+
+/// Who added a follow-up: only the person's own start by themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AddedBy {
+    /// The person, in the app or with the CLI.
+    #[default]
+    Person,
+    /// An AI: the builder, or another program through the MCP server. A suggestion, which starts
+    /// only when the person sends it.
+    Agent,
+}
+
+impl AddedBy {
+    pub fn is_person(&self) -> bool {
+        *self == AddedBy::Person
+    }
+}
+
+/// The first request of `items` the person added: the only kind that starts by itself.
+pub fn first_of_person(items: &[FollowUp]) -> Option<&FollowUp> {
+    items.iter().find(|f| f.added_by.is_person())
 }
 
 /// The saved file.
@@ -77,9 +110,14 @@ pub fn list(root: &Path) -> Result<Vec<FollowUp>, ToolError> {
     Ok(load(root)?.map(|s| s.items).unwrap_or_default())
 }
 
-/// Line up `text` after what is waiting. Refused when it is empty, longer than
-/// [`MAX_FOLLOW_UP_CHARS`] or when [`MAX_FOLLOW_UPS`] already wait.
+/// Line up the person's `text` after what is waiting. Refused when it is empty, longer than
+/// [`MAX_FOLLOW_UP_CHARS`] or when [`MAX_FOLLOW_UPS`] of theirs already wait.
 pub fn add(root: &Path, text: &str) -> Result<FollowUp, ToolError> {
+    add_by(root, text, AddedBy::Person)
+}
+
+/// [`add`], for whoever `by` is; an AI may have at most [`MAX_SUGGESTED_FOLLOW_UPS`] waiting.
+pub fn add_by(root: &Path, text: &str, by: AddedBy) -> Result<FollowUp, ToolError> {
     let text = text.trim();
     if text.is_empty() {
         return Err(ToolError::invalid("There are no words to line up.").with_remediation("Type the request first."));
@@ -93,11 +131,19 @@ pub fn add(root: &Path, text: &str) -> Result<FollowUp, ToolError> {
         .with_remediation("Shorten it, or send it once the build has finished."));
     }
     change(root, |saved| {
-        if saved.items.len() >= MAX_FOLLOW_UPS {
+        let waiting = saved.items.iter().filter(|f| f.added_by == by).count();
+        if by.is_person() && waiting >= MAX_FOLLOW_UPS {
             return Err(ToolError::new(ErrorCode::OverLimit, format!("{MAX_FOLLOW_UPS} requests are already waiting, the most a project keeps."))
                 .with_remediation("Remove one, or wait for one to run."));
         }
-        let item = FollowUp { id: fresh_id(saved), text: text.to_string(), added_ms: crate::inbox::now_ms() };
+        if !by.is_person() && waiting >= MAX_SUGGESTED_FOLLOW_UPS {
+            return Err(ToolError::new(
+                ErrorCode::OverLimit,
+                format!("{MAX_SUGGESTED_FOLLOW_UPS} requests an AI suggested are already waiting, the most a project keeps."),
+            )
+            .with_remediation("Remove one an AI added, or leave them for the person to send."));
+        }
+        let item = FollowUp { id: fresh_id(saved), text: text.to_string(), added_ms: crate::inbox::now_ms(), added_by: by };
         saved.items.push(item.clone());
         Ok(item)
     })
@@ -106,11 +152,20 @@ pub fn add(root: &Path, text: &str) -> Result<FollowUp, ToolError> {
 /// Take follow-up `id` off the list and return it. Only one caller gets it, so this is also how a
 /// window or process claims the next one to start it: another that tries after gets `NotFound`.
 pub fn remove(root: &Path, id: u32) -> Result<FollowUp, ToolError> {
+    remove_by(root, id, AddedBy::Person)
+}
+
+/// [`remove`], for whoever `by` is: an AI may take off only what an AI added.
+pub fn remove_by(root: &Path, id: u32, by: AddedBy) -> Result<FollowUp, ToolError> {
     change(root, |saved| {
         let Some(at) = saved.items.iter().position(|f| f.id == id) else {
             return Err(ToolError::new(ErrorCode::NotFound, format!("No request {id} is waiting in this project."))
                 .with_remediation("List them with project_follow_ups_list; it may have started or been removed already."));
         };
+        if !by.is_person() && saved.items.get(at).is_some_and(|f| f.added_by.is_person()) {
+            return Err(ToolError::new(ErrorCode::NoPermission, format!("Request {id} is the person's: an agent can't remove it."))
+                .with_remediation("Ask the person to remove it in the app or with the CLI. An agent may remove a request an agent added."));
+        }
         Ok(saved.items.remove(at))
     })
 }
@@ -224,9 +279,10 @@ pub enum Next {
     Hold(Hold),
 }
 
-/// Whether the next follow-up starts. `end` is how the build this app watched ended, `None` when it
+/// Whether the person's next follow-up starts (one an AI added never starts by itself:
+/// [`first_of_person`]). `end` is how the build this app watched ended, `None` when it
 /// saw none end since it opened; `needs_person` is whether a question or an approval waits;
-/// `queue_empty` whether any follow-up waits.
+/// `queue_empty` whether none of the person's waits.
 pub fn next(end: Option<BuildEnd>, needs_person: bool, queue_empty: bool) -> Next {
     if queue_empty {
         return Next::Nothing;
@@ -299,11 +355,37 @@ mod tests {
             assert!(list(&ws.root).is_err(), "{bytes}");
             assert!(add(&ws.root, "New words").is_err(), "{bytes}");
             assert!(remove(&ws.root, 1).is_err(), "{bytes}");
-            assert!(put_back(&ws.root, FollowUp { id: 1, text: "Back".into(), added_ms: 0 }).is_err(), "{bytes}");
+            assert!(put_back(&ws.root, FollowUp { id: 1, text: "Back".into(), added_ms: 0, added_by: AddedBy::Person }).is_err(), "{bytes}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes, "the file is kept as it was");
         }
         std::fs::write(&path, r#"{"version":2,"next_id":1,"items":[]}"#).unwrap();
         assert_eq!(list(&ws.root).unwrap_err().code, ErrorCode::NotSupported, "a newer file says to update");
+    }
+
+    /// A file saved before who added each was kept holds the person's own; one an AI added keeps
+    /// saying so, also after a start that didn't happen put it back.
+    #[test]
+    fn who_added_a_request_is_kept_and_older_files_hold_the_persons() {
+        let (_d, ws) = project();
+        std::fs::create_dir_all(ws.inbox_dir()).unwrap();
+        std::fs::write(ws.root.join(FOLLOW_UPS_FILE), r#"{"version":1,"next_id":2,"items":[{"id":1,"text":"Add a dark theme","added_ms":5}]}"#).unwrap();
+        let older = list(&ws.root).unwrap();
+        assert!(older[0].added_by.is_person());
+        let suggested = add_by(&ws.root, "Rewrite it all", AddedBy::Agent).unwrap();
+        let taken = remove(&ws.root, suggested.id).unwrap();
+        put_back(&ws.root, taken).unwrap();
+        let now = list(&ws.root).unwrap();
+        assert_eq!(now[0], suggested, "still an AI's");
+        assert_eq!(first_of_person(&now), older.first(), "it doesn't come before the person's");
+    }
+
+    #[test]
+    fn an_ais_suggestions_never_fill_the_persons_list() {
+        let (_d, ws) = project();
+        while add_by(&ws.root, "And this", AddedBy::Agent).is_ok() {}
+        for i in 0..MAX_FOLLOW_UPS {
+            add(&ws.root, &format!("Request {i}")).unwrap();
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //! didn't start, it goes back in front. Otherwise the list is held, and "Needs you" says why and
 //! offers "Send now". Nothing starts on its own after the app opens again. A request whose save
 //! comes back after its build ended is decided on then, from how that build ended, so it is never
-//! said to run "when this build finishes" once the build is over.
+//! said to run "when this build finishes" once the build is over. Only a request the person added
+//! starts that way: one an AI added is a suggestion, and starts only with its "Send now".
 //!
 //! "Needs you" shows the list as one line, "Queued (n)", which opens in place (`crate::needs_you`).
 
@@ -174,16 +175,14 @@ impl CraftApp {
         }
     }
 
-    /// "Send now": start the open project's first waiting request as its next request, through the
-    /// same path as a typed one. Not while a build runs: it runs after that one.
-    pub fn send_follow_up_now(&mut self) {
+    /// "Send now": start one of the open project's waiting requests as its next request, through
+    /// the same path as a typed one. Not while a build runs.
+    pub fn send_follow_up_now(&mut self, id: u32) {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
         if self.runs.is_busy(&root) {
-            return self.toast(tr("A build is running: this request runs when it finishes."), false);
+            return self.toast(tr("A build is running: send it once that finishes."), false);
         }
-        if let Some(first) = items(self, &root).first() {
-            self.claim_follow_up(&root, first.id, false);
-        }
+        self.claim_follow_up(&root, id, false);
     }
 
     /// A build this app watched ended on `root` and nothing else starts there: start the next
@@ -207,15 +206,17 @@ impl CraftApp {
             Workspace::open(root).is_ok_and(|ws| !craft_anything_engine::inbox::Inbox::new(ws.inbox_dir()).pending().is_empty())
         };
         self.follow_ups.forget(root);
+        // Only the person's own start by themselves; one an AI added waits for their "Send now".
         let list = items(self, root);
-        match follow_ups::next(Some(end), needs_person, list.is_empty()) {
+        let first = follow_ups::first_of_person(&list);
+        match follow_ups::next(Some(end), needs_person, first.is_none()) {
             Next::Nothing => {
                 self.follow_ups.held.remove(root);
                 false
             }
             Next::Start => {
                 self.follow_ups.held.remove(root);
-                list.first().is_some_and(|first| self.claim_follow_up(root, first.id, true))
+                first.is_some_and(|first| self.claim_follow_up(root, first.id, true))
             }
             Next::Hold(why) => {
                 self.follow_ups.held.insert(root.to_path_buf(), Held::Hold(why));

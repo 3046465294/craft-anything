@@ -9501,7 +9501,9 @@ mod try_next {
         h.run_steps(SETTLE);
         // Named in full, shown cut to its first line.
         let row = h.get_by(|n| n.role() == Role::Label && n.label().as_deref() == Some(SEARCH));
-        assert_eq!(row.accesskit_node().value().as_deref(), Some("Add a search box …"));
+        // Screen readers name plain text by its value, so the whole request must be there too.
+        assert_eq!(row.accesskit_node().value().as_deref(), Some(SEARCH));
+        assert!(row.children().any(|run| run.accesskit_node().value().as_deref() == Some("Add a search box …")), "shown cut");
         let row = row.rect();
         assert!(row.height() < 2.0 * h.get_by_label(FORM).rect().height(), "the first line only: {row:?}");
         let edit_off = |h: &Harness<'static, CraftApp>| h.get_by_role_and_label(Role::Button, &format!("Edit: {FORM}")).accesskit_node().is_disabled();
@@ -9892,6 +9894,33 @@ mod queued_follow_ups {
         h.run_steps(SETTLE);
         assert_eq!(runs.started().len(), 2, "nothing more was queued");
         assert!(h.query_by_role_and_label(Role::Button, QUEUE).is_none(), "no build runs: it is gone");
+    }
+
+    /// A request an AI added is a suggestion: a build that ends ready doesn't start it, before or
+    /// after the person's own; "Needs you" says who added it, and "Send now" on it starts it.
+    #[test]
+    fn a_request_an_ai_added_starts_only_when_the_person_sends_it() {
+        const THEIRS: &str = "Rewrite it all";
+        let (_d, ws, runs, mut h) = building();
+        follow_ups::add_by(&ws.root, THEIRS, follow_ups::AddedBy::Agent).unwrap();
+        queue(&mut h, &ws, NEXT);
+        end(&runs, &ws, true, false, true);
+        assert!(wait(&mut h, |_| runs.started().len() == 2), "the person's own starts");
+        assert!(wait(&mut h, |app| !app.follow_ups.changing(&ws.root)));
+        assert_eq!(texts(&ws), [THEIRS], "past the suggestion, which stays");
+        let send = format!("Send now: {THEIRS}");
+        assert!(h.query_by_role_and_label(Role::Button, &send).is_none(), "not while a build runs");
+        end(&runs, &ws, true, false, true);
+        assert!(wait(&mut h, |app| !app.busy()));
+        settle(&mut h);
+        h.run_steps(SETTLE);
+        assert_eq!(runs.started().len(), 2, "the suggestion doesn't start by itself");
+        h.get_by_label("Queued (1), suggested by an AI: 1");
+        h.get_by_label(&format!("Suggested by an AI: {THEIRS}"));
+        h.get_by_role_and_label(Role::Button, &send).click();
+        assert!(wait(&mut h, |_| runs.started().len() == 3), "Send now starts it");
+        assert!(wait(&mut h, |app| !app.follow_ups.changing(&ws.root)));
+        assert!(texts(&ws).is_empty());
     }
 
     /// With a request queued, a build that ends ready isn't told as done while the queued one

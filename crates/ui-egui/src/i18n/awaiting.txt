@@ -527,12 +527,17 @@ A question is answered straight away, so it isn't queued. Switch to Change it to
 Type the request to queue first.
 A question or a command isn't queued: send it instead.
 Nothing is building, so send it now instead.
-A build is running: this request runs when it finishes.
+A build is running: send it once that finishes.
 It wasn't queued.
 Queued ({n})
+Queued ({n}), suggested by an AI: {suggested}
+Suggested by an AI: {request}
+Send now: {request}
+Suggested by the builder or another program. It runs only if you send it.
 The queued requests couldn't be read: {why}
 Starts “{request}” now, as your next request.
 They run one at a time, the first when this build finishes.
+Yours run one at a time, the first when this build finishes.
 Edit: {request}
 Remove: {request}
 Empty the prompt box first, so nothing in it is lost.
