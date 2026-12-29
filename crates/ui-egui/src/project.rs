@@ -1719,6 +1719,8 @@ fn status_at(step: Step) -> Status {
 const SHORT_PAGE: f32 = 500.0;
 /// The least the feed keeps when a tall composer needs the room: a few lines, still scrollable.
 const MIN_FEED_HEIGHT: f32 = 80.0;
+/// About the least the plan takes pinned over the prompt box: its heading, a step and its margins.
+const LEAST_PLAN: f32 = 72.0;
 /// Asks the project's prompt box to take the keyboard on its next frame.
 const FOCUS_PROMPT: &str = "project-focus-prompt";
 /// How far down the composer the prompt box ends, measured each frame.
@@ -1768,19 +1770,54 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     // What needs the person sits between the feed and the composer, at most its share of the
     // pane, and gives way to the composer before the feed does (it scrolls inside itself).
     let pending = crate::needs_you::pending(&app.state.feed);
+    // The builder's open questions, this project's only.
+    let unknowns: Vec<String> = if app.facts.root == ws.root { app.facts.open_questions.clone() } else { Vec::new() };
+    // What "Answer", "You decide" or a suggested next request wrote on the frame before goes
+    // after what's in the prompt box, and the keyboard goes there; nothing is sent until the
+    // person sends it.
+    if let Some(words) = ui.data_mut(|d| d.remove_temp::<Option<String>>(egui::Id::unique(("needs-you-draft", &ws.root)))).flatten() {
+        let input = &mut app.state.project_input;
+        if !input.trim().is_empty() {
+            input.push_str("\n\n");
+        }
+        input.push_str(&words);
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique(FOCUS_PROMPT), true));
+    }
+    // A queued request's Edit, pressed on the frame before: its words come back into the box.
+    if let Some(id) = ui.data_mut(|d| d.remove_temp::<Option<u32>>(egui::Id::unique(("needs-you-edit", &ws.root)))).flatten() {
+        app.edit_follow_up(id);
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique(FOCUS_PROMPT), true));
+    }
+    // After a build, with nothing waiting and the prompt box empty: what to ask for next.
+    let suggestions = crate::try_next::shown(app, &ws, !pending.is_empty());
+    // What the person lined up for after the build (`crate::follow_ups`).
+    let (queued, queued_error) = match crate::follow_ups::read(app, &ws.root) {
+        Ok(list) => (list, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    let queued_shown = !queued.is_empty() || queued_error.is_some();
+    let needs_you = !pending.is_empty() || !unknowns.is_empty() || !suggestions.is_empty() || queued_shown;
+    let running = app.running();
+    let steps: Option<Vec<PlanStep>> = plan(&app.state.feed).filter(|p| running || p.iter().any(|s| s.status != PlanStatus::Done)).map(<[PlanStep]>::to_vec);
     // The smallest window at 200% has no height for what waits, with what answers it, and the
     // prompt box as it usually is: the page's margins and the box give way then, and with no
     // height even so, the feed keeps the whole card (`needs_you::Need`).
     let slim = egui::Margin { top: theme::space::XXS as i8, bottom: theme::space::XXS as i8, ..roomy };
     // Tight, the gap between two items is gap enough over the prompt box.
     let gap_over_prompt = |tight: bool| if tight { 0.0 } else { chat::COMPOSER_GAP };
-    let region_need = crate::needs_you::need(ui.ctx(), &ws.root, &pending, column(app, ui.available_width() - roomy.sum().x, roomy.right).0);
-    let page_height = ui.available_height();
-    let most_for_region = |ctx: &egui::Context, tight: bool| {
-        let margin = if tight { slim } else { roomy };
-        (page_height - margin.sum().y - gap_over_prompt(tight) - theme::space::SM - least_composer(ctx, tight)).max(0.0)
+    let region_need = if pending.is_empty() {
+        crate::needs_you::quiet_need(ui.ctx(), &ws.root, &unknowns, &queued, crate::follow_ups::held(app, &ws.root).is_some())
+    } else {
+        crate::needs_you::need(ui.ctx(), &ws.root, &pending, column(app, ui.available_width() - roomy.sum().x, roomy.right).0)
     };
-    let tight = !pending.is_empty() && most_for_region(ui.ctx(), false) < region_need.tight && most_for_region(ui.ctx(), true) >= region_need.tight;
+    let page_height = ui.available_height();
+    // With no request waiting the plan stays pinned over the prompt box, unless it is tight.
+    let pinned_plan = if pending.is_empty() && steps.is_some() { LEAST_PLAN } else { 0.0 };
+    let most_for_region = |ctx: &egui::Context, tight: bool| {
+        let (margin, plan) = if tight { (slim, 0.0) } else { (roomy, pinned_plan) };
+        (page_height - margin.sum().y - gap_over_prompt(tight) - theme::space::SM - least_composer(ctx, tight) - plan).max(0.0)
+    };
+    let tight = needs_you && most_for_region(ui.ctx(), false) < region_need.tight && most_for_region(ui.ctx(), true) >= region_need.tight;
     let region_most = most_for_region(ui.ctx(), tight);
     let (margin, composer_gap) = (if tight { slim } else { roomy }, gap_over_prompt(tight));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(t.canvas).inner_margin(margin)).show(ui, |ui| {
@@ -1799,33 +1836,6 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // A pinned plan's steps get what's left after everything else, so in a small window they
         // scroll instead of pushing the prompt box's controls out of sight.
         let plan_shown = ui.data(|d| d.get_temp::<f32>(egui::Id::unique(PLAN_SHOWN))).unwrap_or(PLAN_HEIGHT);
-        // The builder's open questions, this project's only.
-        let unknowns: Vec<String> = if app.facts.root == ws.root { app.facts.open_questions.clone() } else { Vec::new() };
-        // What "Answer", "You decide" or a suggested next request wrote on the frame before goes
-        // after what's in the prompt box, and the keyboard goes there; nothing is sent until the
-        // person sends it.
-        if let Some(words) = ui.data_mut(|d| d.remove_temp::<Option<String>>(egui::Id::unique(("needs-you-draft", &ws.root)))).flatten() {
-            let input = &mut app.state.project_input;
-            if !input.trim().is_empty() {
-                input.push_str("\n\n");
-            }
-            input.push_str(&words);
-            ui.data_mut(|d| d.insert_temp(egui::Id::unique(FOCUS_PROMPT), true));
-        }
-        // A queued request's Edit, pressed on the frame before: its words come back into the box.
-        if let Some(id) = ui.data_mut(|d| d.remove_temp::<Option<u32>>(egui::Id::unique(("needs-you-edit", &ws.root)))).flatten() {
-            app.edit_follow_up(id);
-            ui.data_mut(|d| d.insert_temp(egui::Id::unique(FOCUS_PROMPT), true));
-        }
-        // After a build, with nothing waiting and the prompt box empty: what to ask for next.
-        let suggestions = crate::try_next::shown(app, &ws, !pending.is_empty());
-        // What the person lined up for after the build (`crate::follow_ups`).
-        let (queued, queued_error) = match crate::follow_ups::read(app, &ws.root) {
-            Ok(list) => (list, None),
-            Err(why) => (Vec::new(), Some(why)),
-        };
-        let queued_shown = !queued.is_empty() || queued_error.is_some();
-        let needs_you = !pending.is_empty() || !unknowns.is_empty() || !suggestions.is_empty() || queued_shown;
         // The region's height is measured each frame, like the composer's, and the feed gets the rest.
         let region_id = egui::Id::unique(("needs-you-height", &ws.root));
         // The prompt box itself (and what's above it in the composer) is never squeezed; the rows
@@ -1841,16 +1851,16 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             // With room for everything, what the feed can spare; in a small window, at least the
             // region's floor, taken from the feed, but never from the prompt box.
             let spare = room_for_feed_and_composer - comp_h - min_feed - region_gap;
-            let most = if pending.is_empty() { (room_for_feed_and_composer - comp_must - region_gap).max(0.0) } else { region_most };
+            let most = if pending.is_empty() && !tight { (room_for_feed_and_composer - comp_must - region_gap).max(0.0) } else { region_most };
             let cap = spare.max(crate::needs_you::floor().min(most)).min(share).min(most);
             // What waits is never shown without what answers it: past its share if need be, or
             // not here at all.
-            if pending.is_empty() {
-                cap
-            } else if most < region_need.tight {
+            if !pending.is_empty() && most < region_need.tight {
                 0.0
             } else {
-                cap.max(region_need.usual.min(most))
+                // With no request waiting, a tight page keeps a line of the feed too.
+                let least = if pending.is_empty() && tight { region_need.tight } else { region_need.usual };
+                cap.max(least.min(most))
             }
         };
         // "Go to what needs you": the keyboard goes to the region's first entry, never to a choice.
@@ -1870,16 +1880,14 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // Pinned plans, picture tiles and controls share the same height as the draft. Use
         // their measured height so a draft cannot grow into space they already occupy, nor into
         // what a waiting request needs to be answered.
-        let kept = if pending.is_empty() { 0.0 } else { region_need.usual.min(region_cap) };
+        let kept = if pending.is_empty() && !tight { 0.0 } else { region_need.usual.min(region_cap) };
         let text_limit = room_for_feed_and_composer - min_feed - kept - (comp_h - text_h);
         let region_h = if !needs_you { 0.0 } else { ui.data(|d| d.get_temp::<f32>(region_id)).unwrap_or(region_cap).min(region_cap) + region_gap };
-        let limits = Room {
-            pane: available,
-            text: text_limit,
-            plan: (room_for_feed_and_composer - min_feed - (comp_h - plan_shown)).max(0.0),
-            plan_in_region: !pending.is_empty() && region_cap > 0.0,
-            tight,
-        };
+        // The plan is one line there while a request waits, or while there's no height for it over
+        // the prompt box; else it stays pinned.
+        let plan_in_region = (!pending.is_empty() || tight) && region_cap > 0.0;
+        let limits =
+            Room { pane: available, text: text_limit, plan: (room_for_feed_and_composer - min_feed - (comp_h - plan_shown)).max(0.0), plan_in_region, tight };
         // The feed keeps its few lines unless the prompt box and what needs the person need them.
         let feed_floor = if !needs_you { min_feed } else { min_feed.min(room_for_feed_and_composer - comp_must - region_h).max(0.0) };
         let feed_h = (room_for_feed_and_composer - comp_h - region_h).max(feed_floor);
@@ -1900,6 +1908,16 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // sticks again.
         let jump_id = egui::Id::unique(("feed-jump", &ws.root));
         let jump = ui.data_mut(|d| d.remove_temp::<bool>(jump_id)).unwrap_or(false);
+        // On a short page the button would cover much of what little shows: it takes a row of its
+        // own under the feed, the gap over the prompt box where that is free, while it shows.
+        let region_shows = needs_you && region_cap > 0.0;
+        let jump_gap = if region_shows { 0.0 } else { composer_gap + ui.spacing().item_spacing.y };
+        let jump_row = (theme::ControlSize::Small.height() + theme::space::XS * 2.0 - jump_gap).max(0.0);
+        let short_page = page_height < SHORT_PAGE;
+        let jump_shown_id = jump_id.with("shown");
+        let jump_shown = ui.data(|d| d.get_temp::<bool>(jump_shown_id)).unwrap_or(false);
+        let jump_taken = if short_page && jump_shown { jump_row.min(rest.y) } else { 0.0 };
+        rest.y -= jump_taken;
         // The conversation as a whole is a place for the keyboard (F6 lands on it): from there the
         // arrow keys, Page Up and Page Down, Home and End scroll it, and Tab goes into it.
         let feed_rect = egui::Rect::from_min_size(ui.cursor().min, rest);
@@ -1946,8 +1964,24 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         crate::widgets::focus_ring(ui, &feed_pane, view.shrink(1.0));
         crate::keys::region(app, crate::keys::Region::Feed, view);
         let below = feed_area.inner.content_size.y - feed_area.inner.state.clamped_offset().y - view.height();
-        if below > view.height() * feed_view::JUMP_AWAY {
-            let used = feed_view::jump_button(ui, view, jump_id.with("button"));
+        ui.add_space(jump_taken);
+        // With no height for its row and two lines of the feed, the feed keeps the lines; End with
+        // the keyboard in it goes to its end.
+        let fits = !short_page || view.height() + jump_taken >= jump_row + theme::leading(theme::BODY) * 2.0;
+        let away = below > view.height() * feed_view::JUMP_AWAY && fits;
+        if away != jump_shown {
+            ui.data_mut(|d| d.insert_temp(jump_shown_id, away));
+            ui.ctx().request_discard("Jump to latest came or went");
+        }
+        if away {
+            let place = if short_page {
+                // In the middle of its row; the button sits one `SM` inside what it is given.
+                let row = egui::Rect::from_x_y_ranges(view.x_range(), view.bottom()..=view.bottom() + jump_row + jump_gap);
+                egui::Rect::from_center_size(row.center(), Vec2::new(row.width(), theme::ControlSize::Small.height())).expand(theme::space::SM)
+            } else {
+                view
+            };
+            let used = feed_view::jump_button(ui, place, jump_id.with("button"));
             if used.clicked() {
                 ui.data_mut(|d| d.insert_temp(jump_id, true));
                 // The button goes once the end is in view; the keyboard goes on in the prompt box.
@@ -1956,7 +1990,6 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         }
-        let region_shows = needs_you && region_cap > 0.0;
         if region_shows {
             // The feed's content already ends with an item's gap: no second one before the region.
             ui.add_space(-ui.spacing().item_spacing.y);
@@ -1969,10 +2002,6 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             crate::needs_you::gone(ui.ctx(), &ws.root);
             ui.data_mut(|d| d.remove::<f32>(region_id));
         } else {
-            let running = app.running();
-            // The plan is one line here only while a request waits; else it stays pinned.
-            let steps: Option<Vec<PlanStep>> =
-                plan(&app.state.feed).filter(|p| !pending.is_empty() && (running || p.iter().any(|s| s.status != PlanStatus::Done))).map(<[PlanStep]>::to_vec);
             let answers = &app.conversation_jobs.answers;
             let root = ws.root.clone();
             let sending = |id: &str| answers.contains_key(&(root.clone(), id.to_string()));
@@ -1994,7 +2023,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                             open_questions: &unknowns,
                             suggestions: &suggestions,
                             queued: queued_shown.then(|| crate::needs_you::Queued { items: &queued, held, box_full, changing, error: queued_error.as_deref() }),
-                            plan: steps.as_deref().map(|steps| crate::needs_you::Plan { steps, running }),
+                            plan: steps.as_deref().filter(|_| plan_in_region).map(|steps| crate::needs_you::Plan { steps, running }),
                             max_height: region_cap,
                             sending: &sending,
                             effects: &effects,

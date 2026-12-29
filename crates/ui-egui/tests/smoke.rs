@@ -8182,6 +8182,67 @@ fn jump_to_latest_shows_away_from_the_end_and_takes_the_keyboard_to_the_prompt_b
     assert!(h.get_by_label("Ask for a change").is_focused(), "the keyboard is in the prompt box");
 }
 
+/// In the smallest window at 200% "Jump to latest" covers no message's words or actions, wherever
+/// the conversation is scrolled to; it stays a whole control clear of the prompt box, and the
+/// keyboard uses it.
+#[test]
+fn jump_to_latest_covers_no_message_in_the_smallest_window_at_200_percent() {
+    use craft_anything_ui_egui::state::{FeedItem, UserItem};
+    use egui::accesskit::Role;
+    let mut h = readable_feed(Mode::Beginner, egui::vec2(760.0, 520.0), |a| {
+        nothing_waiting(a);
+        a.state.feed = (0..12)
+            .flat_map(|i| {
+                [
+                    FeedItem::User(UserItem::Text(format!("Request {i}, long enough to go on to a second line."))),
+                    FeedItem::Agent { text: format!("Answer {i}, which also goes on to a second line of the page."), streaming: false },
+                ]
+            })
+            .collect::<Vec<_>>()
+            .into();
+    });
+    h.ctx.set_zoom_factor(2.0);
+    h.run_steps(12);
+    let mut seen = 0;
+    for step in 0..12 {
+        let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+        h.event(egui::Event::PointerMoved(feed.center()));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, if step == 0 { 300.0 } else { 17.0 }),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(12);
+        let window = h.ctx.content_rect();
+        let feed = h.get_by_role_and_label(Role::Group, "Conversation").rect();
+        let jump = h.get_by_role_and_label(Role::Button, "Jump to latest").rect();
+        assert!(window.contains_rect(jump) && jump.height() >= 24.0 - 0.5, "step {step}: {jump:?} is a whole control in {window:?}");
+        let prompt = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("project-composer-clip"))).expect("the prompt box was drawn");
+        assert!(jump.bottom() <= prompt.top(), "step {step}: {jump:?} is clear of the prompt box {prompt:?}");
+        let words = h.query_all_by(|n| {
+            n.role() == Role::Label && n.value().or_else(|| n.label()).is_some_and(|l| l.contains(", long enough") || l.contains(", which also"))
+        });
+        for (what, r) in
+            words.map(|n| ("words", n.rect())).chain(h.query_all_by_role_and_label(Role::Button, "Copy the message").map(|n| ("actions", n.rect())))
+        {
+            // What of it shows.
+            let shown = r.intersect(feed);
+            if shown.is_positive() {
+                seen += 1;
+                assert!(!jump.shrink(0.5).intersects(shown), "step {step}: {jump:?} covers {what} at {shown:?}");
+            }
+        }
+    }
+    assert!(seen > 12, "messages were in view: {seen}");
+    h.get_by_label("Jump to latest").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(12);
+    assert!(h.query_by_label("Jump to latest").is_none(), "used from the keyboard, it went to the end");
+}
+
 // ---- The panes: folded and resized from their edges (R2.14) -----------------------------------
 
 use craft_anything_ui_egui::panes::{self, Pane};
@@ -9622,6 +9683,18 @@ mod try_next {
             let first = h.get_all_by_role(Role::Button).find(is_remove).unwrap().rect();
             assert!(first.left() >= region.left() - 0.5 && first.right() <= region.right() + 0.5, "{first:?} is inside Needs you {region:?}, {case}");
             assert!(first.height() >= 24.0 - 0.5, "{first:?} is a target of 24 points, {case}");
+            // Its line shows whole, and each button does once the keyboard is on it.
+            let line = h.get_by(|n| n.role() == Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Queued ("))).rect();
+            assert!(region.contains_rect(line), "the line {line:?} is whole in {region:?}, {case}");
+            for button in ["Send now", "Edit: ", "Remove: "] {
+                let find = |h: &Harness<'static, CraftApp>, act: &dyn Fn(egui_kittest::Node<'_>)| {
+                    act(h.get_all_by_role(Role::Button).find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with(button))).expect("the button"));
+                };
+                find(&h, &|n| n.focus());
+                h.run_steps(SETTLE);
+                let region = self::region(&h);
+                find(&h, &|n| assert!(region.contains_rect(n.rect()), "{button} {:?} is whole in {region:?}, {case}", n.rect()));
+            }
         }
     }
 
