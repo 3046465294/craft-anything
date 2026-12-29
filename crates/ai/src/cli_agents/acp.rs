@@ -1070,7 +1070,8 @@ impl AcpConversation {
             })
             .on_stderr_line(move |l| {
                 let mut g = shared_err.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(s) = g.as_mut().filter(|s| s.generation == generation) else { return };
+                // Nothing more is said for a process whose input failed and whose turn settled.
+                let Some(s) = g.as_mut().filter(|s| s.generation == generation && !s.broken) else { return };
                 if !l.trim().is_empty() {
                     let _ = tx_err.send(AgentEvent::Output { text: l.to_string() });
                 }
@@ -1167,7 +1168,13 @@ impl AcpConversation {
         }
         let text = format!("{}{text}", self.preamble);
         let continuation = retry.then(|| format!("{}{}", self.preamble, crate::failure::CONTINUE_TURN));
-        self.with_core(|c| c.queue_prompt(&text, continuation));
+        // Queued under the same lock that checks the input: a write failing in between settles
+        // the turn, and queuing after it would clear the typed failure it recorded.
+        let mut g = self.lock();
+        if let Some(s) = g.as_mut().filter(|s| !s.broken) {
+            let outs = s.core.queue_prompt(&text, continuation);
+            s.apply(outs, &self.shared, &self.tx, &self.busy);
+        }
     }
 }
 
