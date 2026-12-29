@@ -115,7 +115,8 @@ pub fn describe_value(v: &Value) -> String {
 
 /// Questions about what a program talks to over the network. Only an AI can answer them: without
 /// one, the built-in engines just repeat the first-look card (#3397).
-const NETWORK_QUESTIONS: [&str; 4] = ["What does it send over the internet?", "Does it talk to the internet?", "Which servers does it talk to?", "Which websites does it load?"];
+const NETWORK_QUESTIONS: [&str; 4] =
+    ["What does it send over the internet?", "Does it talk to the internet?", "Which servers does it talk to?", "Which websites does it load?"];
 
 /// Questions to suggest for a kind of target. Without an AI set up, only the questions the
 /// built-in engines can answer are offered.
