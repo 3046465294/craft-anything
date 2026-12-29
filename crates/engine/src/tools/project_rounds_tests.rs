@@ -134,6 +134,25 @@ fn the_report_is_written_only_inside_the_project() {
     assert!(ws.root.join("reports/today.md").is_file());
 }
 
+/// An earlier report is replaced; any other file that exists, the person's README or one of the
+/// report's own name, is refused and left as it is.
+#[test]
+fn the_report_replaces_only_a_report() {
+    let (_d, ws) = project_with_a_round();
+    call(REPORT_TOOL, json!({"project": ws.root})).unwrap();
+    rounds::record(&ws.root, OpenRound::check_only().finish(&ws, RoundEnd::Stopped, None, &CancelToken::default())).unwrap();
+    call(REPORT_TOOL, json!({"project": ws.root})).unwrap();
+    let again = std::fs::read_to_string(ws.root.join(REPORT_FILE)).unwrap();
+    assert!(again.contains("## Round 3"), "written again with the new round: {again}");
+
+    for name in ["README.md", REPORT_FILE] {
+        std::fs::write(ws.root.join(name), "# Build report: how I do it\n\nMine.\n").unwrap();
+        let e = call(REPORT_TOOL, json!({"project": ws.root, "path": name})).unwrap_err();
+        assert!(e.message.contains(name) && e.remediation.as_deref().is_some_and(|r| r.contains("path")), "{e:?}");
+        assert_eq!(std::fs::read_to_string(ws.root.join(name)).unwrap(), "# Build report: how I do it\n\nMine.\n");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_report_does_not_follow_a_link_out_of_the_project() {

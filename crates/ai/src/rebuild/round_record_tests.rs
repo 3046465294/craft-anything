@@ -102,6 +102,17 @@ fn run_once(
     reply: &str,
     verdict: impl FnOnce(&CancelToken) -> Verdict,
 ) -> (Result<String, ToolError>, Vec<String>) {
+    run_asking(ws, Some("Make the notes page"), files, reply, verdict)
+}
+
+/// [`run_once`] with `message` as its request; none: Try again.
+fn run_asking(
+    ws: &mut Workspace,
+    message: Option<&str>,
+    files: Vec<(&'static str, &'static str)>,
+    reply: &str,
+    verdict: impl FnOnce(&CancelToken) -> Verdict,
+) -> (Result<String, ToolError>, Vec<String>) {
     let mut worker = check_worker(ws, false);
     let prompts = Arc::default();
     let model = Writes { app: ws.app_dir(), files, reply: reply.into(), prompts: Arc::clone(&prompts) };
@@ -121,7 +132,7 @@ fn run_once(
     };
     let mut kinds = KindRegistry::built_in();
     kinds.register(Arc::new(JudgedKind(verdict(&worker.stop))));
-    let opts = RunOptions { message: Some("Make the notes page".into()), kinds, max_rounds: 1, ..RunOptions::default() };
+    let opts = RunOptions { message: message.map(str::to_string), kinds, max_rounds: 1, ..RunOptions::default() };
     let result = worker.run(ws, entry, Some(api), None, KeptHistory::default(), &opts);
     let prompts = prompts.lock().unwrap_or_else(PoisonError::into_inner).clone();
     (result, prompts)
@@ -224,4 +235,51 @@ fn a_round_keeps_the_builder_that_really_ran_it_when_the_project_names_none() {
     run_once(&mut ws, vec![("index.html", "<h1>Notes</h1>\n")], NOTES_PAGE, |_| Verdict::Alike(97.0)).0.unwrap();
     let r = saved(&ws).pop().unwrap();
     assert_eq!(r.builder.as_deref(), Some("Writes"), "the AI the run used, by its name in Settings → AI");
+}
+
+/// A request whose run ended before its first round (the builder was signed out) left no round,
+/// so Try again, which has no message, must not count its round toward the request before it.
+#[test]
+fn try_again_after_a_run_that_never_began_a_round_works_on_the_request_that_was_sent() {
+    let (_d, mut ws) = project();
+    let page = || vec![("index.html", "<h1>Notes</h1>\n")];
+    run_once(&mut ws, page(), NOTES_PAGE, |_| Verdict::Alike(97.0)).0.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // A file where the app's folder goes stops the run after the request is taken up and before
+    // any round, as a signed-out builder does.
+    let (app, aside) = (ws.app_dir(), ws.root.join("aside"));
+    std::fs::rename(&app, &aside).unwrap();
+    std::fs::write(&app, "in the way").unwrap();
+    assert!(run_asking(&mut ws, Some("Add a search box"), Vec::new(), NOTES_PAGE, |_| Verdict::Alike(97.0)).0.is_err());
+    assert_eq!(saved(&ws).len(), 1, "no round of it");
+    std::fs::remove_file(&app).unwrap();
+    std::fs::rename(&aside, &app).unwrap();
+
+    run_asking(&mut ws, None, page(), NOTES_PAGE, |_| Verdict::Alike(97.0)).0.unwrap();
+    let all = saved(&ws);
+    let (first, tried_again) = (all[0].request_started_ms, all[1].request_started_ms);
+    assert!(first.is_some() && tried_again > first, "{first:?} then {tried_again:?}");
+    run_asking(&mut ws, None, page(), NOTES_PAGE, |_| Verdict::Alike(97.0)).0.unwrap();
+    assert_eq!(saved(&ws).last().and_then(|r| r.request_started_ms), tried_again, "a second try is the same request");
+}
+
+/// A coding agent's text blocks end without a line break, so words that resume after a tool are
+/// joined to what came before it: the list must still be found.
+#[test]
+fn a_list_that_is_all_the_builder_says_after_a_tool_is_read() {
+    let mut words = Words::default();
+    words.add("Let me ");
+    words.add("verify.");
+    words.tool_started();
+    words.add("[changes]\n- There's a page to write notes on. | files: index.html\n[/changes]");
+    let reply = words.said;
+    assert_eq!(rounds::parse_change_list(&reply).map(|l| l.items.len()), Some(1), "{reply:?}");
+    assert_eq!(rounds::without_lists(&reply), "Let me verify.");
+
+    let mut ordinary = Words::default();
+    ordinary.add("Let me verify. ");
+    ordinary.tool_started();
+    ordinary.add("It ");
+    ordinary.add("works.");
+    assert_eq!(ordinary.said, "Let me verify. It works.", "other words are kept as they came");
 }

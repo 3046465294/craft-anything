@@ -7,7 +7,7 @@ use clap::Args;
 use craft_anything_ai::rebuild::{self, RebuildRun, RunEvent, RunOptions};
 use craft_anything_ai::{AgentEvent, AiHub, BackendKind};
 use craft_anything_engine::inbox::{Answer, Request, RequestKind};
-use craft_anything_engine::workspace::Workspace;
+use craft_anything_engine::workspace::{Workspace, rounds};
 use craft_anything_evidence::ToolError;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -189,7 +189,7 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
         errln!(io, "{}", rebuild::replaced_builder_notice(&replacement.saved, &replacement.used));
     }
     let mut ok = false;
-    let mut line_open = false;
+    let mut words = Shown::default();
     loop {
         if cli.context.interrupt.is_set() {
             run.stop();
@@ -197,21 +197,21 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
         for e in run.poll() {
             match e {
                 RunEvent::Step { step, text } => {
-                    end_line(io, &mut line_open);
+                    words.end(io);
                     outln!(io, "[{}] {text}", step.label());
                 }
-                RunEvent::Agent(e) => show_agent(io, &e, &mut line_open),
+                RunEvent::Agent(e) => show_agent(io, &e, &mut words),
                 RunEvent::Note { shown, .. } => {
-                    end_line(io, &mut line_open);
+                    words.end(io);
                     outln!(io, "  + {shown}");
                 }
                 RunEvent::Ask(r) => {
-                    end_line(io, &mut line_open);
+                    words.end_line(io);
                     let answer = if a.unattended { auto_answer(io, &r) } else { prompt_answer(io, &cli.context, &r) };
                     run.answer(&r.id, &answer)?;
                 }
                 RunEvent::Checked(c) => {
-                    end_line(io, &mut line_open);
+                    words.end(io);
                     match c.similarity {
                         Some(s) => outln!(io, "[Check {}] {s:.0}% alike — {}", c.shown_number(), c.note),
                         None => outln!(io, "[Check {}] {}", c.shown_number(), c.note),
@@ -222,7 +222,7 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 RunEvent::UsageSaved { .. } => {}
                 RunEvent::TurnUsage { .. } => {}
                 RunEvent::Finished { ok: o, message, paused } => {
-                    end_line(io, &mut line_open);
+                    words.end(io);
                     outln!(
                         io,
                         "{}",
@@ -250,18 +250,15 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
 /// and the lines the project's activity log records for the rest (statuses and the end of each
 /// turn on stdout, the agent's own stderr on stderr), in the log's words. A tool's result and a
 /// permission the run answers itself are left to the log.
-fn show_agent(io: &mut Io<'_>, e: &AgentEvent, line_open: &mut bool) {
+fn show_agent(io: &mut Io<'_>, e: &AgentEvent, words: &mut Shown) {
     match e {
-        AgentEvent::TextDelta { text } => {
-            outp!(io, "{text}");
-            *line_open = !text.ends_with('\n');
-        }
+        AgentEvent::TextDelta { text } => words.add(io, text),
         AgentEvent::ToolStarted { tool, input, .. } => {
-            end_line(io, line_open);
+            words.end(io);
             outln!(io, "  · {}", rebuild::activity::describe(tool, input, &[]).words());
         }
         AgentEvent::Error { message, remediation, log } => {
-            end_line(io, line_open);
+            words.end(io);
             outln!(io, "  ! {message}");
             if let Some(r) = remediation {
                 outln!(io, "{r}");
@@ -271,12 +268,18 @@ fn show_agent(io: &mut Io<'_>, e: &AgentEvent, line_open: &mut bool) {
             }
         }
         _ => {
-            let Some((kind, words)) = rebuild::activity::agent_line(e) else { return };
-            let line = rebuild::activity::logged(&words);
+            let Some((kind, said)) = rebuild::activity::agent_line(e) else { return };
+            let line = rebuild::activity::logged(&said);
             if line.is_empty() {
                 return;
             }
-            end_line(io, line_open);
+            // A line of the program's own may come in the middle of what the builder says; the
+            // turn's end is the end of it.
+            if matches!(e, AgentEvent::TurnDone { .. }) {
+                words.end(io)
+            } else {
+                words.end_line(io)
+            }
             match kind {
                 // A program's own stderr goes on stderr, on a line of its own where both reach one terminal.
                 rebuild::activity::LineKind::Output => errln!(io, "{line}"),
@@ -286,10 +289,56 @@ fn show_agent(io: &mut Io<'_>, e: &AgentEvent, line_open: &mut bool) {
     }
 }
 
-fn end_line(io: &mut Io<'_>, open: &mut bool) {
-    if *open {
-        outln!(io);
-        *open = false;
+/// The builder's words as they are printed: like the app, without the change list and the proposed
+/// next requests its replies end with, which the project's round keeps. What was printed can't be
+/// taken back, so words that may be the start of one of those blocks wait until it is clear.
+#[derive(Default)]
+struct Shown {
+    /// What it has said since the last event that ended its words.
+    said: String,
+    /// How much of `said` is printed, in bytes.
+    printed: usize,
+    /// The last line printed has no end yet.
+    line_open: bool,
+}
+
+impl Shown {
+    fn add(&mut self, io: &mut Io<'_>, text: &str) {
+        self.said.push_str(text);
+        let shown = rounds::shown_streaming(&self.said).len();
+        self.print_to(io, shown);
+    }
+
+    /// Print what isn't printed yet of the first `to` bytes said.
+    fn print_to(&mut self, io: &mut Io<'_>, to: usize) {
+        let Some(new) = self.said.get(self.printed..to).filter(|new| !new.is_empty()) else { return };
+        outp!(io, "{new}");
+        self.line_open = !new.ends_with('\n');
+        self.printed = to;
+    }
+
+    /// It stopped speaking: what was held back and turned out to be its own words is printed, and
+    /// its change list as a plain list.
+    fn end(&mut self, io: &mut Io<'_>) {
+        let shown = rounds::shown_reply(&self.said).len();
+        self.print_to(io, shown);
+        self.end_line(io);
+        if shown < self.said.len()
+            && let Some(list) = rounds::parse_change_list(&self.said).filter(|l| !l.items.is_empty())
+        {
+            outln!(io, "What changed, in the builder's words:");
+            for item in &list.items {
+                outln!(io, "  - {}", item.text);
+            }
+        }
+        self.said.clear();
+        self.printed = 0;
+    }
+
+    fn end_line(&mut self, io: &mut Io<'_>) {
+        if std::mem::take(&mut self.line_open) {
+            outln!(io);
+        }
     }
 }
 
@@ -353,12 +402,43 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         {
             let mut io = Io::new(&mut out, &mut err);
-            let mut open = false;
+            let mut words = Shown::default();
             for e in events {
-                show_agent(&mut io, e, &mut open);
+                show_agent(&mut io, e, &mut words);
             }
         }
         (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn turn_done() -> AgentEvent {
+        AgentEvent::TurnDone { backend: "B".into(), input_tokens: 5, output_tokens: 7, tokens_unknown: false, cost_usd: None, cost_is_estimate: false }
+    }
+
+    /// However the reply arrives, its block lines never print; the list prints as a plain one.
+    #[test]
+    fn the_builders_blocks_never_print_and_its_change_list_does_as_plain_lines() {
+        let reply = "Made the page.\n\n[changes]\n- There's a page for notes. | files: index.html\n[/changes]\n\n[next]\n- Add a search box\n[/next]\n";
+        for size in [1, 7, reply.len()] {
+            let bytes: Vec<char> = reply.chars().collect();
+            let mut events: Vec<AgentEvent> = bytes.chunks(size).map(|c| AgentEvent::TextDelta { text: c.iter().collect() }).collect();
+            // A line of the agent's own in the middle of the block doesn't make it print.
+            events.insert(events.len() / 2, AgentEvent::Output { text: "warning: slow disk".into() });
+            events.push(turn_done());
+            let (out, _) = shown(&events);
+            assert!(out.starts_with("Made the page.\n"), "{size}: {out:?}");
+            assert!(!out.contains('[') && !out.contains("files:"), "{size}: {out:?}");
+            assert!(out.lines().any(|l| l.trim() == "- There's a page for notes."), "{size}: {out:?}");
+        }
+    }
+
+    /// Words held back because they looked like a block's start print once it's clear they aren't.
+    #[test]
+    fn words_that_only_look_like_a_block_print_in_full() {
+        let said = ["I set the ", "[next]", " table:\n", "[chan", "ged] it", " and\n[next]\n- half"];
+        let mut events: Vec<AgentEvent> = said.iter().map(|t| AgentEvent::TextDelta { text: t.to_string() }).collect();
+        events.push(turn_done());
+        let (out, _) = shown(&events);
+        assert!(out.starts_with(&said.concat()), "{out:?}");
     }
 
     #[test]

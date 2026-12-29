@@ -165,7 +165,9 @@ pub struct Live {
     /// The keyboard goes to this pane's tab on the next frame (it opened over the page, or closed).
     focus: Option<Pane>,
     /// The last fold or show, as a screen reader hears it.
-    said: Option<String>,
+    said: crate::keys::Said,
+    /// The screen and project on the frame before.
+    page: Option<(crate::state::Screen, Option<std::path::PathBuf>)>,
 }
 
 impl Live {
@@ -214,7 +216,7 @@ pub fn is_open(app: &CraftApp, pane: Pane) -> bool {
 /// over the page when there isn't. The tab and the palette's commands both come here.
 pub fn set_open(app: &mut CraftApp, pane: Pane, open: bool) {
     if is_open(app, pane) != open {
-        app.state.panes.said = Some(pane.said(open));
+        app.state.panes.said.say(pane.said(open));
     }
     let live = &mut app.state.panes;
     if live.narrow(pane) {
@@ -240,10 +242,22 @@ pub fn set_open(app: &mut CraftApp, pane: Pane, open: bool) {
 /// palette's commands change a pane away from where the keyboard is. Drawn on every frame once
 /// something has been said, so a screen reader hears each change.
 fn announce(ui: &mut Ui, app: &CraftApp) {
-    let Some(said) = &app.state.panes.said else { return };
-    let node = ui.interact(Rect::from_min_size(ui.cursor().min, Vec2::ZERO), Id::unique("pane-said"), Sense::hover());
-    node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said));
-    ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
+    app.state.panes.said.node(ui, Rect::from_min_size(ui.cursor().min, Vec2::ZERO), Id::unique("pane-said"));
+}
+
+/// Another screen or project is on: a pane that was open over the last one closes with it, so it
+/// neither dims the new page nor takes its first Escape. Call at the start of a frame, before its
+/// keys are read. The keyboard goes back to the sidebar's tab if it was in the sidebar.
+pub fn follow_page(app: &mut CraftApp, ctx: &egui::Context) {
+    let page = (app.state.screen, app.workspace.as_ref().map(|w| w.root.clone()));
+    let before = app.state.panes.page.replace(page.clone());
+    if before.is_none_or(|b| b == page) {
+        return;
+    }
+    let was = app.state.panes.over.take();
+    let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.rect);
+    let in_sidebar = was == Some(Pane::Sidebar) && focused.is_some_and(|r| crate::keys::is_in(app, crate::keys::Region::Sidebar, r));
+    app.state.panes.focus = in_sidebar.then_some(Pane::Sidebar);
 }
 
 /// Closes the pane open over the page, if one is (Escape). Whether one was.

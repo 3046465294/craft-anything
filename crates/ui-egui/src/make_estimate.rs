@@ -125,7 +125,7 @@ pub enum Cost {
 
 /// The words for `e`, the estimate of a build of `kind` by `builder`.
 pub fn words(e: &Estimate, kind: MadeKind, builder: Option<&str>) -> Words {
-    let Some(f) = &e.found else { return Words::None(tr("No estimate yet: nothing like this has been built on this computer.")) };
+    let Some(f) = &e.found else { return Words::None(tr("No estimate yet: no build like this has been recorded on this computer.")) };
     let span = |ms: u64| Duration::from_millis(ms);
     let range = usage::duration_range_words(span(f.time.low_ms), span(f.time.high_ms));
     let time = if f.builds == 1 { trf("Took {time} last time", &[("time", &range)]) } else { trf("Usually {time}", &[("time", &range)]) };

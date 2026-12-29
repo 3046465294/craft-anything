@@ -303,6 +303,70 @@ fn an_older_project_without_rounds_opens_and_newer_or_broken_files_are_left_alon
     assert_eq!(std::fs::read(ws.root.join(ROUNDS_FILE)).unwrap(), b"{ not json");
 }
 
+/// A `rounds.json` or a report-named file a person has in the folder of their own project is
+/// their app's file: rounds still save, it is listed as the app's, a copy takes it and a delete
+/// leaves it. One that only resembles a record (another field, no rounds, numbers out of order)
+/// is theirs too.
+#[test]
+fn a_root_rounds_json_is_the_persons_file() {
+    let one = serde_json::to_value(RoundRecord { round: 1, ..OpenRound::check_only().finish(&project().1, RoundEnd::Stopped, None, &CancelToken::default()) })
+        .unwrap();
+    let theirs = [
+        br#"{"rounds": ["knockout", "final"]}"#.to_vec(),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "next_round": 1, "rounds": []})).unwrap(),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "next_round": 2, "rounds": [&one], "league": "north"})).unwrap(),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "next_round": 1, "rounds": [&one]})).unwrap(),
+    ];
+    for bytes in theirs {
+        let what = String::from_utf8_lossy(&bytes).into_owned();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("game");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), "<p>hi</p>").unwrap();
+        std::fs::write(root.join("rounds.json"), &bytes).unwrap();
+        std::fs::write(root.join(REPORT_FILE), "My own notes").unwrap();
+        let ws = Workspace::create_at(&root, "Game", "x", TargetRef::None, Some(crate::workspace::ExistingFiles::Edit)).unwrap();
+        assert_eq!(read(&root).unwrap(), [], "{what}: no rounds of ours");
+        record(&root, OpenRound::check_only().finish(&ws, RoundEnd::Stopped, None, &CancelToken::default())).unwrap();
+        assert_eq!(read(&root).unwrap().len(), 1, "{what}: the round is saved beside it");
+        for name in ["rounds.json", REPORT_FILE] {
+            assert!(!ws.is_own_record(&root.join(name)), "{what}: {name} is shown and edited as the app's");
+        }
+        assert!(snap(&ws).files.contains_key("rounds.json"), "{what}: a round that changes it counts it");
+        let copy = ws.duplicate("Game copy").unwrap();
+        assert_eq!(std::fs::read(copy.app_dir().join("rounds.json")).unwrap(), bytes, "{what}: a copy takes it");
+        assert!(copy.app_dir().join(REPORT_FILE).is_file());
+        ws.delete().unwrap();
+        assert_eq!(std::fs::read(root.join("rounds.json")).unwrap(), bytes, "{what}: a delete leaves it");
+        assert_eq!(std::fs::read(root.join(REPORT_FILE)).unwrap(), b"My own notes");
+        assert!(!root.join(ROUNDS_FILE).exists(), "{what}: ours goes with the project");
+    }
+}
+
+/// Rounds a development build saved in the project folder itself are read, move with the next
+/// round saved, and go with the project.
+#[test]
+fn an_unreleased_builds_root_record_is_read_and_moved() {
+    let (_d, ws) = project();
+    let round = || OpenRound::check_only().finish(&ws, RoundEnd::Stopped, None, &CancelToken::default());
+    record(&ws.root, round()).unwrap();
+    record(&ws.root, round()).unwrap();
+    let old = ws.root.join("rounds.json");
+    std::fs::rename(ws.root.join(ROUNDS_FILE), &old).unwrap();
+    let before = read(&ws.root).unwrap();
+    assert_eq!(before.len(), 2, "read where it was");
+    assert!(old.is_file(), "reading moves nothing");
+    let added = record(&ws.root, round()).unwrap();
+    assert!(added.round > before[1].round, "its numbers go on");
+    assert!(!old.exists() && ws.root.join(ROUNDS_FILE).is_file());
+    assert_eq!(read(&ws.root).unwrap().len(), 3);
+
+    std::fs::rename(ws.root.join(ROUNDS_FILE), &old).unwrap();
+    let root = ws.root.clone();
+    ws.delete().unwrap();
+    assert!(!root.exists(), "nothing of ours is left to keep the folder");
+}
+
 #[test]
 fn only_the_newest_rounds_are_kept_and_numbers_never_repeat() {
     let (_d, ws) = project();
@@ -435,7 +499,7 @@ fn the_next_requests_are_hidden_from_the_words_shown_whole_or_half_written() {
     assert_eq!(shown_reply(&finished), "I made the change.");
     // As it streams, after the list closed: the block's opening line a few letters at a time.
     let listed = reply_with(&["Made the header blue."]);
-    for tail in ["[", "[n", "[ne", "[nex", "[next", "[next]", "[next]\n- Add a fo", "[next]\n- Add a footer\n[/ne"] {
+    for tail in ["[", "[n", "[ne", "[nex", "[next", "[next]", "[next]\n-", "[next]\n1.", "[next]\n- Add a fo", "[next]\n- Add a footer\n[/ne"] {
         let cut = format!("{listed}\n{tail}");
         assert_eq!(shown_streaming(&cut), "I made the change.", "{cut:?}");
     }

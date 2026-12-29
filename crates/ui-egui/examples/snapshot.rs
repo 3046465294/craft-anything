@@ -448,6 +448,36 @@ fn main() {
             }
         });
     }
+    // The Approvals menu open from the prompt box's row, with one kind off Default, at a usual size
+    // and in the smallest window.
+    for (name, width, height) in [("zz-prompt-row-approvals-open", 1280.0, 820.0), ("zz-prompt-row-approvals-open-smallest", 760.0, 520.0)] {
+        if !want(name) {
+            continue;
+        }
+        let make = || {
+            use craft_anything_engine::workspace::{ActionKind, Approval};
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            demo::fill_project(&mut a);
+            a.state.feed.retain(|i| !matches!(i, craft_anything_ui_egui::state::FeedItem::Ask { .. }));
+            if let Some(ws) = a.workspace.as_mut() {
+                ws.manifest.approvals.insert(ActionKind::Publish, Approval::Ask);
+            }
+            a
+        };
+        render_then(&out, name, width, height, scale, make, |harness| {
+            use egui_kittest::kittest::Queryable as _;
+            // Approvals itself, or the Options button it folds into where the row has no room.
+            let approvals = |n: &egui_kittest::kittest::AccessKitNode<'_>| {
+                n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("Approvals"))
+            };
+            if harness.query_by(approvals).is_none() {
+                harness.get_by_role_and_label(egui::accesskit::Role::Button, "Options").click();
+                harness.run_steps(4);
+            }
+            harness.get_by(approvals).click();
+            harness.run_steps(12);
+        });
+    }
     // A build the app closed on mid-way: the Continue card.
     if want("project-interrupted") {
         render(&out, "project-interrupted", w, h, scale, || {
@@ -1712,6 +1742,33 @@ fn side_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn Fn(
             && let Some(ws) = proposing(out.join(format!("demo-{name}")), next)
         {
             render_then(out, name, width, height, scale, app(ws, SideTab::Overview), settle);
+        }
+    }
+    // Queued requests an AI added (R2.14): alone, in the smallest window, and with the person's own.
+    for (name, width, height, own) in
+        [("zz-queued-suggested", w, h, false), ("zz-queued-suggested-smallest", 760.0, 520.0, false), ("zz-queued-suggested-and-own", w, h, true)]
+    {
+        use craft_anything_engine::workspace::follow_ups::{self, AddedBy};
+        if want(name)
+            && let Some(ws) = rounds_project(&out.join(format!("demo-{name}")), false)
+        {
+            let _ = follow_ups::add_by(&ws.root, "Replace the menu with one that opens on a tap", AddedBy::Agent);
+            if own {
+                let _ = follow_ups::add(&ws.root, "Add a contact form");
+            }
+            let make = app(ws.clone(), SideTab::Overview);
+            render_then(out, name, width, height, scale, make, move |harness| {
+                use egui_kittest::kittest::Queryable as _;
+                settle(harness);
+                if own {
+                    if let Some(line) =
+                        harness.query_by(|n| n.role() == egui::accesskit::Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Queued (")))
+                    {
+                        line.click();
+                    }
+                    harness.run_steps(12);
+                }
+            });
         }
     }
     // Requests queued for after the build (R2.14): "Queue for after" beside Send while it builds;

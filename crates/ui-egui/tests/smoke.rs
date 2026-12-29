@@ -8395,6 +8395,57 @@ fn a_narrow_window_opens_the_side_panel_over_the_feed_and_escape_closes_it() {
     assert!(h.get_by_label("New project").rect().width() <= 60.0, "back to its icons");
 }
 
+/// A pane open over the page goes with the page: on another screen, or on another project, nothing
+/// is dimmed and Escape isn't spent on a panel that isn't there.
+#[test]
+fn a_pane_over_the_page_closes_when_the_page_changes() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let other = Workspace::create(d.path(), "Other", "A notes app", TargetRef::None).unwrap();
+    for to_project in [false, true] {
+        let mut h = pane_harness(egui::vec2(760.0, 820.0));
+        h.get_by_label("Show the side panel").click();
+        h.run_steps(SETTLE);
+        assert_eq!(h.state().state.panes.over, Some(Pane::Side));
+        if to_project {
+            h.state_mut().open_workspace(other.clone());
+        } else {
+            h.state_mut().state.screen = Screen::Home;
+        }
+        h.run_steps(SETTLE);
+        assert_eq!(h.state().state.panes.over, None);
+        h.state_mut().state.screen = Screen::Project;
+        h.run_steps(SETTLE);
+        assert!(h.query_by_label("Open folder").is_none(), "and doesn't come back by itself");
+        // On another project the keyboard stays on the tab it was on; away from one the tab is gone.
+        assert!(to_project || !h.get_by_label("Show the side panel").is_focused(), "nor take the keyboard");
+    }
+}
+
+/// A dialog's keys and commands never put a second dialog in the place of an open one, which would
+/// drop what was typed in it and what waits on it.
+#[test]
+fn a_command_that_opens_a_dialog_leaves_the_open_one() {
+    use craft_anything_ui_egui::state::Modal;
+    let mut h = pane_harness(egui::vec2(1280.0, 820.0));
+    h.state_mut().state.modal = Some(Modal::Ghidra);
+    h.run_steps(2);
+    for query in ["Keyboard shortcuts", "Rename the project"] {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        h.run_steps(2);
+        h.state_mut().state.palette.query = query.into();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(SETTLE);
+        assert_eq!(h.state().state.modal, Some(Modal::Ghidra), "{query}");
+    }
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(SETTLE);
+    assert_eq!(h.state().state.modal, Some(Modal::Ghidra), "nor by its keys");
+    assert!(h.state().state.toasts.iter().any(|(t, _)| t.contains("Close the open dialog first")), "it says why");
+}
+
 #[test]
 fn the_palette_folds_and_shows_the_panes_as_their_tabs_do() {
     let palette = |h: &mut Harness<'static, CraftApp>, command: &str| {
@@ -9501,7 +9552,9 @@ mod try_next {
         h.run_steps(SETTLE);
         // Named in full, shown cut to its first line.
         let row = h.get_by(|n| n.role() == Role::Label && n.label().as_deref() == Some(SEARCH));
-        assert_eq!(row.accesskit_node().value().as_deref(), Some("Add a search box …"));
+        // Screen readers name plain text by its value, so the whole request must be there too.
+        assert_eq!(row.accesskit_node().value().as_deref(), Some(SEARCH));
+        assert!(row.children().any(|run| run.accesskit_node().value().as_deref() == Some("Add a search box …")), "shown cut");
         let row = row.rect();
         assert!(row.height() < 2.0 * h.get_by_label(FORM).rect().height(), "the first line only: {row:?}");
         let edit_off = |h: &Harness<'static, CraftApp>| h.get_by_role_and_label(Role::Button, &format!("Edit: {FORM}")).accesskit_node().is_disabled();
@@ -9892,6 +9945,33 @@ mod queued_follow_ups {
         h.run_steps(SETTLE);
         assert_eq!(runs.started().len(), 2, "nothing more was queued");
         assert!(h.query_by_role_and_label(Role::Button, QUEUE).is_none(), "no build runs: it is gone");
+    }
+
+    /// A request an AI added is a suggestion: a build that ends ready doesn't start it, before or
+    /// after the person's own; "Needs you" says who added it, and "Send now" on it starts it.
+    #[test]
+    fn a_request_an_ai_added_starts_only_when_the_person_sends_it() {
+        const THEIRS: &str = "Rewrite it all";
+        let (_d, ws, runs, mut h) = building();
+        follow_ups::add_by(&ws.root, THEIRS, follow_ups::AddedBy::Agent).unwrap();
+        queue(&mut h, &ws, NEXT);
+        end(&runs, &ws, true, false, true);
+        assert!(wait(&mut h, |_| runs.started().len() == 2), "the person's own starts");
+        assert!(wait(&mut h, |app| !app.follow_ups.changing(&ws.root)));
+        assert_eq!(texts(&ws), [THEIRS], "past the suggestion, which stays");
+        let send = format!("Send now: {THEIRS}");
+        assert!(h.query_by_role_and_label(Role::Button, &send).is_none(), "not while a build runs");
+        end(&runs, &ws, true, false, true);
+        assert!(wait(&mut h, |app| !app.busy()));
+        settle(&mut h);
+        h.run_steps(SETTLE);
+        assert_eq!(runs.started().len(), 2, "the suggestion doesn't start by itself");
+        h.get_by_label("Queued (1), suggested by an AI: 1");
+        h.get_by_label(&format!("Suggested by an AI: {THEIRS}"));
+        h.get_by_role_and_label(Role::Button, &send).click();
+        assert!(wait(&mut h, |_| runs.started().len() == 3), "Send now starts it");
+        assert!(wait(&mut h, |app| !app.follow_ups.changing(&ws.root)));
+        assert!(texts(&ws).is_empty());
     }
 
     /// With a request queued, a build that ends ready isn't told as done while the queued one

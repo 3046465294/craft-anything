@@ -34,9 +34,14 @@ use std::path::Path;
 use std::sync::PoisonError;
 use std::time::SystemTime;
 
-/// Where the rounds are kept in the project folder.
-pub const ROUNDS_FILE: &str = "rounds.json";
-/// Where `project_report_export` writes the build report unless told otherwise.
+/// Where the rounds are kept: in inbox/, which Craft Anything already keeps for itself, so a
+/// `rounds.json` a person has in their own project's folder is never claimed, hidden or removed.
+pub const ROUNDS_FILE: &str = "inbox/rounds.json";
+/// Where development builds before the first release with rounds kept them. A file there is the
+/// person's unless it is unmistakably one of those records ([`unreleased_record`]).
+const UNRELEASED_FILE: &str = "rounds.json";
+/// Where `project_report_export` writes the build report unless told otherwise. Once written it
+/// is the person's file: it isn't one of the names Craft Anything keeps (`OWN_NAMES`).
 pub const REPORT_FILE: &str = "craft-build-report.md";
 /// The lock every save of [`ROUNDS_FILE`] holds, so two writers can't lose a round.
 const ROUNDS_LOCK: &str = "inbox/rounds.lock";
@@ -152,15 +157,18 @@ pub struct RoundRecord {
 }
 
 /// When the request a new run works on started: `now` for a new request (the person sent one,
-/// or the project has no rounds yet), else the request of the last recorded round, which the run
-/// carries on (none when that round was saved before requests were kept).
+/// or the project has no rounds yet), else the last request sent ([`begin_request`]), or that of
+/// the last recorded round, which the run carries on (none when that round was saved before
+/// requests were kept).
 pub fn request_start(root: &Path, new_request: bool, now: u64) -> Option<u64> {
     if new_request {
         return Some(now);
     }
-    match read(root).ok().and_then(|all| all.last().cloned()) {
-        Some(last) => last.request_started_ms,
-        None => Some(now),
+    let Some(saved) = load(root).ok().flatten() else { return Some(now) };
+    let sent = saved.request_started_ms;
+    match saved.rounds.last() {
+        Some(last) => sent.or(last.request_started_ms),
+        None => Some(sent.unwrap_or(now)),
     }
 }
 
@@ -346,6 +354,10 @@ struct Saved {
     version: u32,
     /// The number the next round gets, so a number is never given twice even after old rounds go.
     next_round: u32,
+    /// When the last request the person sent started ([`begin_request`]), which may have no round
+    /// yet. Missing until one is sent, and in files saved before it was kept (still version 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_started_ms: Option<u64>,
     rounds: Vec<RoundRecord>,
 }
 
@@ -359,6 +371,32 @@ pub fn read(root: &Path) -> Result<Vec<RoundRecord>, ToolError> {
 }
 
 fn load(root: &Path) -> Result<Option<Saved>, ToolError> {
+    Ok(current(root)?.or_else(|| unreleased_record(root)))
+}
+
+/// The record a development build left in the project folder itself, when the file there is
+/// unmistakably one: its version, its three fields and no other, and at least one round, numbered
+/// in order. Anything else there is the person's file and is left alone.
+fn unreleased_record(root: &Path) -> Option<Saved> {
+    let path = root.join(UNRELEASED_FILE);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let doc: Value = serde_json::from_slice(&read_file_capped(&path, MAX_ROUNDS_BYTES).ok()?).ok()?;
+    let ours = doc.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "version" | "next_round" | "rounds")));
+    let saved: Saved = serde_json::from_value(doc).ok().filter(|s: &Saved| ours && s.version == FIRST_VERSION)?;
+    let numbers: Vec<u32> = saved.rounds.iter().map(|r| r.round).chain([saved.next_round]).collect();
+    (!saved.rounds.is_empty() && numbers.is_sorted_by(|a, b| a < b)).then_some(saved)
+}
+
+/// The development builds' record in the project folder, when there is one, for removing it with
+/// the project.
+pub(super) fn unreleased_path(root: &Path) -> Option<std::path::PathBuf> {
+    unreleased_record(root).map(|_| root.join(UNRELEASED_FILE))
+}
+
+/// The record at [`ROUNDS_FILE`]; `None` when there is no file.
+fn current(root: &Path) -> Result<Option<Saved>, ToolError> {
     let path = root.join(ROUNDS_FILE);
     let bytes = match read_file_capped(&path, MAX_ROUNDS_BYTES) {
         Ok(bytes) => bytes,
@@ -386,21 +424,49 @@ fn unreadable(why: &str) -> ToolError {
 /// Save `record` as the project's next round and return it with its number. A file from a newer
 /// Craft Anything, or one that can't be read, is left as it is and the round isn't saved.
 pub fn record(root: &Path, mut record: RoundRecord) -> Result<RoundRecord, ToolError> {
+    change(root, |saved| {
+        let last = saved.rounds.last().map_or(0, |r| r.round);
+        record.round = saved.next_round.max(last.saturating_add(1)).max(1);
+        saved.next_round = record.round.saturating_add(1);
+        saved.rounds.push(record.clone());
+        let over = saved.rounds.len().saturating_sub(MAX_ROUNDS_KEPT);
+        saved.rounds.drain(..over);
+    })?;
+    Ok(record)
+}
+
+/// The person sent a new request at `started_ms`: kept before any round of it, so a run that ends
+/// before its first round (the builder is signed out) and is tried again still works on this
+/// request, not the one before it ([`request_start`]).
+pub fn begin_request(root: &Path, started_ms: u64) -> Result<(), ToolError> {
+    change(root, |saved| saved.request_started_ms = Some(started_ms))
+}
+
+/// Read, change and save the record under its lock.
+fn change(root: &Path, f: impl FnOnce(&mut Saved)) -> Result<(), ToolError> {
     let _one_at_a_time = RECORDING.lock().unwrap_or_else(PoisonError::into_inner);
     let _held = super::hold_lock(root, ROUNDS_LOCK, || {
         ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project's rounds.").with_remediation("The round wasn't saved.")
     })?;
-    let mut saved = load(root)?.unwrap_or(Saved { version: ROUNDS_VERSION, next_round: 1, rounds: Vec::new() });
-    let last = saved.rounds.last().map_or(0, |r| r.round);
-    record.round = saved.next_round.max(last.saturating_add(1)).max(1);
-    saved.next_round = record.round.saturating_add(1);
+    let mut moved = None;
+    let mut saved = match current(root)? {
+        Some(saved) => saved,
+        None => {
+            let left = unreleased_record(root);
+            moved = left.is_some().then(|| root.join(UNRELEASED_FILE));
+            left.unwrap_or(Saved { version: ROUNDS_VERSION, next_round: 1, request_started_ms: None, rounds: Vec::new() })
+        }
+    };
+    f(&mut saved);
     saved.version = ROUNDS_VERSION;
-    saved.rounds.push(record.clone());
-    let over = saved.rounds.len().saturating_sub(MAX_ROUNDS_KEPT);
-    saved.rounds.drain(..over);
     let json = serde_json::to_vec_pretty(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
     crate::project::write_atomic(&root.join(ROUNDS_FILE), &json)?;
-    Ok(record)
+    if let Some(old) = moved
+        && let Err(e) = std::fs::remove_file(&old)
+    {
+        log::warn!("couldn't remove {} after moving its rounds to {ROUNDS_FILE}: {e}", old.display());
+    }
+    Ok(())
 }
 
 /// A round under way: started before the builder's turn, finished after its check (or when it
@@ -857,6 +923,14 @@ fn listed(line: &str) -> bool {
     t.is_empty() || bullet(t).is_some()
 }
 
+/// Whether `line`, still arriving, is no more yet than the mark a list item starts with ("-",
+/// "1", "1.").
+fn item_begins(line: &str) -> bool {
+    let t = line.trim();
+    let number = t.strip_suffix(['.', ')']).unwrap_or(t);
+    matches!(t, "-" | "*" | "•") || ((1..=2).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The closing line of the section `line` opens, if it opens one.
 fn opens(line: &str) -> Option<&'static str> {
     SECTIONS.iter().find(|(open, _)| line.trim().eq_ignore_ascii_case(open)).map(|(_, close)| *close)
@@ -1040,7 +1114,7 @@ pub fn shown_streaming(reply: &str) -> std::borrow::Cow<'_, str> {
         keep -= 1;
     }
     if let Some(open) = (0..keep).rev().find(|&i| outside(i) && lines.get(i).is_some_and(|l| opens(l).is_some()))
-        && lines.get(open + 1..keep).unwrap_or_default().iter().all(|l| listed(l))
+        && lines.get(open + 1..keep).unwrap_or_default().iter().all(|l| listed(l) || (!l.ends_with('\n') && item_begins(l)))
     {
         keep = open;
     }

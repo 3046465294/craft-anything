@@ -9,7 +9,8 @@
 //! didn't start, it goes back in front. Otherwise the list is held, and "Needs you" says why and
 //! offers "Send now". Nothing starts on its own after the app opens again. A request whose save
 //! comes back after its build ended is decided on then, from how that build ended, so it is never
-//! said to run "when this build finishes" once the build is over.
+//! said to run "when this build finishes" once the build is over. Only a request the person added
+//! starts that way: one an AI added is a suggestion, and starts only with its "Send now".
 //!
 //! "Needs you" shows the list as one line, "Queued (n)", which opens in place (`crate::needs_you`).
 
@@ -174,16 +175,14 @@ impl CraftApp {
         }
     }
 
-    /// "Send now": start the open project's first waiting request as its next request, through the
-    /// same path as a typed one. Not while a build runs: it runs after that one.
-    pub fn send_follow_up_now(&mut self) {
+    /// "Send now": start one of the open project's waiting requests as its next request, through
+    /// the same path as a typed one. Not while a build runs.
+    pub fn send_follow_up_now(&mut self, id: u32) {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
         if self.runs.is_busy(&root) {
-            return self.toast(tr("A build is running: this request runs when it finishes."), false);
+            return self.toast(tr("A build is running: send it once that finishes."), false);
         }
-        if let Some(first) = items(self, &root).first() {
-            self.claim_follow_up(&root, first.id, false);
-        }
+        self.claim_follow_up(&root, id, false);
     }
 
     /// A build this app watched ended on `root` and nothing else starts there: start the next
@@ -200,22 +199,22 @@ impl CraftApp {
         } else {
             BuildEnd::Stopped
         };
-        // What "Needs you" shows for the open project; another project's waiting requests on disk.
-        let needs_person = if self.workspace.as_ref().is_some_and(|w| w.root == root) {
-            !crate::needs_you::pending(&self.state.feed).is_empty()
-        } else {
-            Workspace::open(root).is_ok_and(|ws| !craft_anything_engine::inbox::Inbox::new(ws.inbox_dir()).pending().is_empty())
-        };
+        // What "Needs you" shows for the open project, and any project's waiting requests on disk:
+        // the open one's feed is empty while its conversation is still being read.
+        let shown = self.workspace.as_ref().is_some_and(|w| w.root == root) && !crate::needs_you::pending(&self.state.feed).is_empty();
+        let needs_person = shown || Workspace::open(root).is_ok_and(|ws| !craft_anything_engine::inbox::Inbox::new(ws.inbox_dir()).pending().is_empty());
         self.follow_ups.forget(root);
+        // Only the person's own start by themselves; one an AI added waits for their "Send now".
         let list = items(self, root);
-        match follow_ups::next(Some(end), needs_person, list.is_empty()) {
+        let first = follow_ups::first_of_person(&list);
+        match follow_ups::next(Some(end), needs_person, first.is_none()) {
             Next::Nothing => {
                 self.follow_ups.held.remove(root);
                 false
             }
             Next::Start => {
                 self.follow_ups.held.remove(root);
-                list.first().is_some_and(|first| self.claim_follow_up(root, first.id, true))
+                first.is_some_and(|first| self.claim_follow_up(root, first.id, true))
             }
             Next::Hold(why) => {
                 self.follow_ups.held.insert(root.to_path_buf(), Held::Hold(why));
@@ -240,6 +239,16 @@ impl CraftApp {
     fn tell_untold_end(&mut self, root: &Path, untold: bool) {
         if untold {
             self.notices.push(crate::tell::Told::project(crate::tell::Event::Finished, root));
+        }
+    }
+
+    /// What is typed in `root`'s prompt box: the one on screen, or what waits there until that
+    /// project is opened again (`state.unsent`).
+    fn typed_for(&mut self, root: &Path) -> &mut String {
+        if self.workspace.as_ref().is_some_and(|w| w.root == root) {
+            &mut self.state.project_input
+        } else {
+            &mut self.state.unsent.entry(root.to_path_buf()).or_default().0
         }
     }
 
@@ -278,11 +287,9 @@ impl CraftApp {
                 }
             }
             (Purpose::Add { text }, Err(e)) => {
-                // Back in the box, before anything typed since.
-                if self.workspace.as_ref().is_some_and(|w| w.root == root) {
-                    let input = &mut self.state.project_input;
-                    *input = if input.trim().is_empty() { text } else { format!("{text}\n{input}") };
-                }
+                // Back in its project's box, before anything typed since.
+                let input = self.typed_for(&root);
+                *input = if input.trim().is_empty() { text } else { format!("{text}\n{input}") };
                 let lead = tr("It wasn't queued.");
                 self.toast(format!("{lead} {}", e.for_people()), true);
             }
@@ -290,8 +297,9 @@ impl CraftApp {
             (Purpose::Edit { .. }, Ok(_)) => crate::keys::say(self, tr("Back in the prompt box, off the queue.")),
             (Purpose::Edit { text }, Err(e)) => {
                 // Still on the list: the copy in the box goes, so it isn't sent twice.
-                if self.workspace.as_ref().is_some_and(|w| w.root == root) && self.state.project_input.trim() == text.trim() {
-                    self.state.project_input.clear();
+                let input = self.typed_for(&root);
+                if input.trim() == text.trim() {
+                    input.clear();
                 }
                 self.toast(e.for_people(), true);
             }
@@ -315,8 +323,8 @@ impl CraftApp {
     }
 
     /// Start a request taken off `root`'s list as the person's next request: the open project's
-    /// through the prompt box's own path, another's in the background as its notes are. One that
-    /// didn't start goes back in front.
+    /// into its feed (`start_queued`), another's in the background as its notes are. One that
+    /// didn't start goes back in front, and leaves nothing in the feed.
     fn start_follow_up(&mut self, root: &Path, item: FollowUp, automatic: bool, untold: bool) {
         // Something started there meanwhile (the person sent a message): it runs after that one.
         // Otherwise it started if the project is now building, or waiting for a free build slot
@@ -325,8 +333,7 @@ impl CraftApp {
             false
         } else if self.workspace.as_ref().is_some_and(|w| w.root == root) {
             crate::try_next::put_away(self, root);
-            self.deliver(root.to_path_buf(), item.text.clone(), Vec::new(), Ok(Vec::new()));
-            self.runs.is_busy(root)
+            self.start_queued(&item.text, automatic)
         } else {
             self.start_follow_up_elsewhere(root, &item.text)
         };
@@ -361,12 +368,15 @@ impl CraftApp {
     /// Start a waiting request on a project that isn't open, as its builder's notes are.
     fn start_follow_up_elsewhere(&mut self, root: &Path, text: &str) -> bool {
         let Ok(ws) = Workspace::open(root) else { return false };
-        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return false };
+        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else {
+            self.toast(crate::project::no_builder(), true);
+            return false;
+        };
         let opts = self.run_options(Some(backend), Some(text.to_string()), Some(text.to_string()), Vec::new());
         match self.launch(ws, opts) {
             Ok(_) => true,
             Err(e) => {
-                self.toast(e.message, true);
+                self.toast(e.for_people(), true);
                 false
             }
         }
@@ -407,7 +417,7 @@ mod tests {
         let (_d, root, app) = queued_after_the_end(false);
         assert!(!app.starting(&root));
         assert_eq!(held(&app, &root), Some(Held::Hold(Hold::Stopped)), "held, with why");
-        let said = app.state.keys.said.clone().unwrap_or_default();
+        let said = app.state.keys.said.words.clone().unwrap_or_default();
         assert!(said.contains(&Held::Hold(Hold::Stopped).words()) && !said.contains("runs when this build finishes"), "{said}");
     }
 }

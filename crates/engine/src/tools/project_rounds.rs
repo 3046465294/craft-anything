@@ -39,7 +39,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: ESTIMATE_TOOL,
             title: "Estimate a build's time and cost",
-            summary: "How long a build of this kind of thing takes and what it costs, from this computer's own history only: the rounds recorded in the projects `project_list` lists (at most the 50 most recently updated; `left_out` counts the rest). A build is the rounds of one project's first build summed: their time, and the cost of the rounds that reported one; only a build with a round that ran to its check counts. Rounds of follow-up requests sent after it are left out (each round's `request_started_ms` says which request it worked on); rounds recorded before rounds kept that can't be told apart and count together, and `found.unsplit_builds` counts the builds that may include follow-ups. `limits` says in plain words what the estimate can't account for: a build's time always includes any wait for the person's answers or approvals, which the records don't tell apart from work, and with `unsplit_builds` the follow-ups it may include. `kind` is what is made: `website`, `app` (a copy of a program), `game` (built with a game engine), `fresh` (nothing to copy) or `own` (the person's own project, edited in place); a project's kind is read from its target, stack and folder. `builder` is the AI that would build (a name from Settings → AI). The answer rests on the most specific history there is, named in `found.basis`: `kind_and_builder` (same kind, same builder; a project built with the default builder of its time doesn't record which, so it matches no builder), else `kind`, else `any`. `found.builds` is how many builds it rests on; `found.time` is in milliseconds and `found.cost` in US dollars, each a `low`–`high` range: one build is its own (low = high), fewer than 5 span the lowest to the highest, and from 5 up the 25th to 75th percentile. The cost rests only on the `cost_builds` that reported one (null when none did); `cost_kind` says whether it was `billed` to an API key, is the coding agent's own `estimate` at API prices (not a bill; a subscription isn't charged it) or a `part_estimate`. With no usable history `found` is null and `none_reason` says why (`no_projects`, `no_finished_builds`). A project whose rounds.json can't be read is left out and counted in `skipped`. Nothing is guessed: no built-in averages or prices.",
+            summary: "How long a build of this kind of thing takes and what it costs, from this computer's own history only: the rounds recorded in the projects `project_list` lists (at most the 50 most recently updated; `left_out` counts the rest). A build is the rounds of one project's first build summed: their time, and the cost of the rounds that reported one; only a build with a round that ran to its check counts. Rounds of follow-up requests sent after it are left out (each round's `request_started_ms` says which request it worked on); rounds recorded before rounds kept that can't be told apart and count together, and `found.unsplit_builds` counts the builds that may include follow-ups. A project already built before its rounds were recorded (its first recorded check isn't its first) gives no build. `limits` says in plain words what the estimate can't account for: a build's time always includes any wait for the person's answers or approvals, which the records don't tell apart from work, and with `unsplit_builds` the follow-ups it may include. `kind` is what is made: `website`, `app` (a copy of a program), `game` (built with a game engine), `fresh` (nothing to copy) or `own` (the person's own project, edited in place); a project's kind is read from its target, stack and folder. `builder` is the AI that would build (a name from Settings → AI). The answer rests on the most specific history there is, named in `found.basis`: `kind_and_builder` (same kind, same builder; a project built with the default builder of its time doesn't record which, so it matches no builder), else `kind`, else `any`. `found.builds` is how many builds it rests on; `found.time` is in milliseconds and `found.cost` in US dollars, each a `low`–`high` range: one build is its own (low = high), fewer than 5 span the lowest to the highest, and from 5 up the 25th to 75th percentile. The cost rests only on the `cost_builds` that reported one (null when none did); `cost_kind` says whether it was `billed` to an API key, is the coding agent's own `estimate` at API prices (not a bill; a subscription isn't charged it) or a `part_estimate`. With no usable history `found` is null and `none_reason` says why (`no_projects`, `no_finished_builds`). A project whose rounds.json can't be read is left out and counted in `skipped`. Nothing is guessed: no built-in averages or prices.",
             beginner: "Says roughly how long a build like this takes and what it costs, from your earlier builds.",
             toolset: Toolset::Projects,
             effects: Effects::READ_ONLY,
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: REPORT_TOOL,
             title: "Export a build report",
-            summary: "Write a project's build report as Markdown: per round, when it ran and for how long, the builder's tokens and reported cost, the files and lines it changed, its check's results and likeness, and the builder's list of what changed with what checking it against the files found. Written to craft-build-report.md in the project folder, or to `path` (a .md file inside the project folder; nothing outside it is written). The builder's words are escaped, so the report can't load anything when opened.",
+            summary: "Write a project's build report as Markdown: per round, when it ran and for how long, the builder's tokens and reported cost, the files and lines it changed, its check's results and likeness, and the builder's list of what changed with what checking it against the files found. Written to craft-build-report.md in the project folder, or to `path` (a .md file inside the project folder; nothing outside it is written). An earlier build report there is replaced; any other file that exists is refused, never written over. The report is the person's file: deleting the project leaves it. The builder's words are escaped, so the report can't load anything when opened.",
             beginner: "Saves a report of every round of the build: time, cost and what changed.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -124,6 +124,10 @@ fn project_report_export(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let p: ReportParams = parse_params(params)?;
     let ws = open(&p.project)?;
     let path = report_path(&ws, p.path.as_deref())?;
+    if path.symlink_metadata().is_ok() && !is_report(&path) {
+        return Err(ToolError::invalid(format!("{} already exists and isn't a build report, so it wasn't written over.", path.display()))
+            .with_remediation("Give another name in `path`, a .md file that doesn't exist yet in the project folder. Nothing was written."));
+    }
     let all = rounds::read(&ws.root)?;
     let text = report(&ws, &all, crate::inbox::now_ms());
     if let Some(parent) = path.parent() {
@@ -154,7 +158,7 @@ fn report_path(ws: &Workspace, asked: Option<&std::path::Path>) -> Result<PathBu
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
         return Err(ToolError::invalid(format!("{} isn't a .md file.", asked.display())).with_remediation("Name a file ending in .md."));
     }
-    if ws.is_own_record(&path) && path != root.join(REPORT_FILE) {
+    if ws.is_own_record(&path) {
         return Err(ToolError::new(
             ErrorCode::NoPermission,
             format!("{} is one of Craft Anything's own records, so the report isn't written over it.", asked.display()),
@@ -164,16 +168,36 @@ fn report_path(ws: &Workspace, asked: Option<&std::path::Path>) -> Result<PathBu
     Ok(path)
 }
 
+/// How every report's first line starts, and the paragraph every report has near its top: together
+/// they say a file is a report this tool wrote ([`is_report`]).
+const HEADING: &str = "# Build report: ";
+const ABOUT: &str = "A round is the builder's turn and the check after it. Files are compared with how they were before the round; dependency and build-output folders are left out. Lines are counted by their text, without a diff, so a line that only moved isn't counted. The list of what changed is the builder's own; each item is checked against the files that changed.\n";
+/// How much of a file's start [`is_report`] reads: the heading, the request and the paragraph.
+const REPORT_HEAD: u64 = 256 * 1024;
+
+/// Whether the file at `path` is a build report this tool wrote, so a new one may replace it. Any
+/// other file, or one that can't be read, is the person's.
+fn is_report(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let Ok((file, _)) = craft_anything_platform::fs::open_regular_file(path) else { return false };
+    let mut head = Vec::new();
+    if file.take(REPORT_HEAD).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&head);
+    head.starts_with(HEADING) && head.contains(ABOUT.trim_end())
+}
+
 /// The Markdown report of `all`, written at `now_ms`.
 pub fn report(ws: &Workspace, all: &[RoundRecord], now_ms: u64) -> String {
     let m = &ws.manifest;
-    let mut out = format!("# Build report: {}\n\n", md(&m.name));
+    let mut out = format!("{HEADING}{}\n\n", md(&m.name));
     let request = m.request.lines().next().unwrap_or_default();
     if !request.trim().is_empty() {
         let _ = writeln!(out, "What was asked: {}\n", md(request));
     }
     let _ = writeln!(out, "Written {}. Rounds recorded: {}.\n", when(now_ms), all.len());
-    out.push_str("A round is the builder's turn and the check after it. Files are compared with how they were before the round; dependency and build-output folders are left out. Lines are counted by their text, without a diff, so a line that only moved isn't counted. The list of what changed is the builder's own; each item is checked against the files that changed.\n");
+    out.push_str(ABOUT);
     if all.is_empty() {
         out.push_str("\nNo rounds are recorded yet: they are recorded from the first build after this version of Craft Anything.\n");
     }

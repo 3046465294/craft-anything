@@ -397,9 +397,9 @@ enum Focus {
 
 /// Asks the region to put the keyboard on its first entry on its next frame ("Go to what needs
 /// you"): the most urgent request, else the open questions' line, else the queued requests' line
-/// (`queued`: some wait), else the first suggested next request (`try_next`: some are shown).
-/// Answers whether there was anything to go to.
-pub fn ask_focus(ctx: &egui::Context, root: &std::path::Path, feed: &Feed, open_questions: &[String], queued: bool, try_next: bool) -> bool {
+/// (`queued`: some wait), else the first suggested next request (`try_next`: some are shown). Only
+/// when the region is drawn this frame: a request kept for later would take the keyboard then.
+pub fn ask_focus(ctx: &egui::Context, root: &std::path::Path, feed: &Feed, open_questions: &[String], queued: bool, try_next: bool) {
     let to = pending(feed)
         .into_iter()
         .next()
@@ -407,11 +407,9 @@ pub fn ask_focus(ctx: &egui::Context, root: &std::path::Path, feed: &Feed, open_
         .or_else(|| (!open_questions.is_empty()).then_some(Focus::Unknowns))
         .or_else(|| queued.then_some(Focus::Queued))
         .or_else(|| try_next.then_some(Focus::TryNext));
-    let any = to.is_some();
-    if any {
+    if to.is_some() {
         ctx.data_mut(|d| d.insert_temp(key(root, "focus"), to));
     }
-    any
 }
 
 /// Asks the region to open a waiting request's entry and put the keyboard on its line, as the
@@ -424,7 +422,7 @@ pub fn focus_entry(ctx: &egui::Context, root: &std::path::Path, id: FeedId) {
 #[derive(Clone, Default)]
 struct Said {
     ids: Vec<FeedId>,
-    text: String,
+    text: crate::keys::Said,
 }
 
 /// Says through a live region when something starts needing the person and when it is answered,
@@ -439,23 +437,21 @@ pub fn announce(ui: &mut Ui, root: &std::path::Path, pending: &[Pending]) -> boo
     let fresh: Vec<&Pending> = pending.iter().filter(|p| !said.ids.contains(&p.id)).collect();
     let gone = said.ids.iter().any(|i| !ids.contains(i));
     if let Some(first) = fresh.first() {
-        said.text = if fresh.len() == 1 {
+        said.text.say(if fresh.len() == 1 {
             trf("Needs you: {what}", &[("what", &heading(&first.request))])
         } else {
             trf("Needs you: {n} requests are waiting.", &[("n", &fresh.len().to_string())])
-        };
+        });
     } else if gone {
-        said.text = if ids.is_empty() {
+        said.text.say(if ids.is_empty() {
             tr("Answered. Nothing else needs you.")
         } else {
             trf("Answered. Still waiting on you: {n}.", &[("n", &ids.len().to_string())])
-        };
+        });
     }
     let arrived = said.ids.is_empty() && !ids.is_empty();
     said.ids = ids;
-    let node = ui.interact(Rect::from_min_size(ui.cursor().min, Vec2::ZERO), id, Sense::hover());
-    node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said.text));
-    ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
+    said.text.node(ui, Rect::from_min_size(ui.cursor().min, Vec2::ZERO), id);
     ui.data_mut(|d| d.insert_temp(id, said));
     arrived
 }
@@ -506,8 +502,8 @@ pub struct QueuedOut {
     pub edit: Option<u32>,
     /// Remove this one.
     pub remove: Option<u32>,
-    /// Send now: the first one starts.
-    pub send_now: bool,
+    /// Send now: this one starts.
+    pub send_now: Option<u32>,
 }
 
 /// What the region is drawn from.
@@ -676,7 +672,7 @@ pub fn region(ui: &mut Ui, r: Region) -> Out {
                         tight,
                         width,
                         reached: &mut reached,
-                        first: i == 0,
+                        place: i,
                         focus: focus.as_ref() == Some(&Focus::Entry(p.id.clone())),
                         sending: sending(&p.request.id),
                         draft: drafts.entry(p.request.id.clone()).or_default(),
@@ -781,8 +777,8 @@ fn ease_out(x: f32) -> f32 {
 
 /// How one entry is drawn this frame.
 struct EntryState<'a> {
-    /// It's the first: open unless folded.
-    first: bool,
+    /// Its place among the waiting requests. The first is open unless folded.
+    place: usize,
     /// The keyboard was asked to come to it: it opens, and its line takes the keyboard.
     focus: bool,
     /// Its answer is on its way.
@@ -806,7 +802,8 @@ struct EntryState<'a> {
 /// is asked and does ([`what_is_asked`]), which scrolls by itself when it is long, so the risk and
 /// the three choices under it stay in view; under a question, its details and its answers.
 fn entry(ui: &mut Ui, root: &std::path::Path, p: &Pending, asked: Asked, e: EntryState, t: &Tokens) -> Option<(String, Answer, String)> {
-    let EntryState { first, focus, sending, draft, cuts, room, tight, width, reached } = e;
+    let EntryState { place, focus, sending, draft, cuts, room, tight, width, reached } = e;
+    let first = place == 0;
     if tight {
         ui.spacing_mut().item_spacing.y = theme::space::XXS;
     }
@@ -850,6 +847,10 @@ fn entry(ui: &mut Ui, root: &std::path::Path, p: &Pending, asked: Asked, e: Entr
             }
             if sending {
                 ui.label(RichText::new(tr("Sending your answer…")).color(t.text_dim));
+                ui.disable();
+            }
+            // Its place doesn't count: moving up must not take the keyboard from words being typed.
+            if just_shown(ui, open_id.with("choices"), 0) {
                 ui.disable();
             }
             out = question_controls(ui, r, draft);
@@ -915,6 +916,9 @@ fn entry(ui: &mut Ui, root: &std::path::Path, p: &Pending, asked: Asked, e: Entr
             ui.label(RichText::new(tr("Sending your answer…")).color(t.text_dim));
             ui.disable();
         }
+        if just_shown(ui, open_id.with("choices"), place) {
+            ui.disable();
+        }
         out = if tight { small_choices(ui, r) } else { choices(ui, r) };
         cuts.push(ui.min_rect().bottom());
     });
@@ -927,6 +931,25 @@ fn entry(ui: &mut Ui, root: &std::path::Path, p: &Pending, asked: Asked, e: Entr
         }
     }
     out
+}
+
+/// How long a request's choices stay off once they show, or move to another place in the list, in
+/// seconds: the second click of a double click, or one aimed at the request that was there a moment
+/// before, falls on them within it and answers nothing.
+const CHOICE_GUARD: f64 = 0.5;
+
+/// Whether the choices kept under `id`, at `place` in the list, have shown there for less than
+/// [`CHOICE_GUARD`]. Call on every frame they are drawn.
+fn just_shown(ui: &Ui, id: egui::Id, place: usize) -> bool {
+    let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
+    let before: Option<(f64, u64, usize)> = ui.data(|d| d.get_temp(id));
+    let since = before.filter(|(_, drawn, at)| *at == place && frame <= drawn + 1).map_or(now, |(since, ..)| since);
+    ui.data_mut(|d| d.insert_temp(id, (since, frame, place)));
+    let left = CHOICE_GUARD - (now - since);
+    if left > 0.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
+    left > 0.0
 }
 
 /// How far Up, Down, Page Up and Page Down move what scrolls `page` high while `id` has the
@@ -1176,13 +1199,23 @@ fn unknown_list(ui: &mut Ui, root: &std::path::Path, questions: &[String], cuts:
 
 /// The requests lined up for after the build as one quiet line, "Queued (n)", that opens in place
 /// to the list: each one's first line (the whole request in its tooltip and its name), with Edit
-/// and Remove. When they wait for the person, why, and "Send now", stay under the line, open or
-/// not. `focus`: the keyboard was asked to come to the line.
+/// and Remove. When the person's wait for them, why, and "Send now", stay under the line, open or
+/// not. One an AI added is a suggestion: the line counts it, its row says so and has its own "Send
+/// now", and with nothing else queued the list starts open, so its words are read before it is
+/// sent. `focus`: the keyboard was asked to come to the line.
 fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool, cuts: &mut Vec<f32>, t: &Tokens) -> QueuedOut {
     let mut out = QueuedOut::default();
     let open_id = key(root, "queued-open");
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    let words = trf("Queued ({n})", &[("n", &q.items.len().to_string())]);
+    let own = craft_anything_engine::workspace::follow_ups::first_of_person(q.items);
+    let suggested = q.items.iter().filter(|f| !f.added_by.is_person()).count();
+    let only_suggested = suggested > 0 && own.is_none();
+    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(only_suggested);
+    let n = q.items.len().to_string();
+    let words = if suggested == 0 {
+        trf("Queued ({n})", &[("n", &n)])
+    } else {
+        trf("Queued ({n}), suggested by an AI: {suggested}", &[("n", &n), ("suggested", &suggested.to_string())])
+    };
     let (head, _) = disclosure(ui, &words, open, Line::Quiet(Meaning::Queue.icon()), t);
     if focus {
         head.request_focus();
@@ -1199,31 +1232,27 @@ fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool,
         ui.add(egui::Label::new(RichText::new(trf("The queued requests couldn't be read: {why}", &[("why", why)])).size(theme::SMALL).color(t.text)).wrap());
         cuts.push(ui.min_rect().bottom());
     }
-    if let (Some(why), Some(first)) = (&q.held, q.items.first()) {
+    if let (Some(why), Some(first)) = (&q.held, own) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(why).size(theme::SMALL).color(t.text_dim));
-            let send = ui.add_enabled(
-                !q.changing,
-                widgets::Button::new(widgets::ButtonKind::Secondary, "Send now").icon(Some(Meaning::Continue.icon())).size(theme::ControlSize::Small),
-            );
-            let what = crate::follow_ups::first_line(&first.text).to_string();
-            let hint = trf("Starts “{request}” now, as your next request.", &[("request", &what)]);
-            ui.ctx().accesskit_node_builder(send.id, |n| n.set_description(hint.clone()));
-            if send.on_hover_text(&hint).clicked() {
-                out.send_now = true;
+            if send_now(ui, first, q) {
+                out.send_now = Some(first.id);
             }
         });
         cuts.push(ui.min_rect().bottom());
     }
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(only_suggested);
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), open_id.with("fold"), open);
     state.set_open(open);
     state.show_body_unindented(ui, |ui| {
         ui.add_space(theme::space::XS);
-        if q.held.is_none() {
-            ui.add(
-                egui::Label::new(RichText::new(tr("They run one at a time, the first when this build finishes.")).size(theme::SMALL).color(t.text_dim)).wrap(),
-            );
+        if q.held.is_none() && own.is_some() {
+            let when = if suggested == 0 {
+                tr("They run one at a time, the first when this build finishes.")
+            } else {
+                tr("Yours run one at a time, the first when this build finishes.")
+            };
+            ui.add(egui::Label::new(RichText::new(when).size(theme::SMALL).color(t.text_dim)).wrap());
             ui.add_space(theme::space::XS);
         }
         for item in q.items {
@@ -1234,7 +1263,26 @@ fn queued_requests(ui: &mut Ui, root: &std::path::Path, q: &Queued, focus: bool,
     out
 }
 
+/// "Send now" for a queued request, saying which one it starts. Whether it was pressed.
+fn send_now(ui: &mut Ui, item: &craft_anything_engine::workspace::follow_ups::FollowUp, q: &Queued) -> bool {
+    let send = ui.add_enabled(
+        !q.changing,
+        widgets::Button::new(widgets::ButtonKind::Secondary, "Send now").icon(Some(Meaning::Continue.icon())).size(theme::ControlSize::Small),
+    );
+    let request = [("request", crate::follow_ups::first_line(&item.text))];
+    let hint = trf("Starts “{request}” now, as your next request.", &request);
+    ui.ctx().accesskit_node_builder(send.id, |n| {
+        // Each suggestion has its own, told apart by its request.
+        if !item.added_by.is_person() {
+            n.set_label(trf("Send now: {request}", &request));
+        }
+        n.set_description(hint.clone());
+    });
+    send.on_hover_text(&hint).clicked()
+}
+
 /// One queued request: its first line, cut to the room left of its buttons, then Edit and Remove.
+/// One an AI added says so under them, with "Send now" once nothing is building.
 fn queued_row(ui: &mut Ui, item: &craft_anything_engine::workspace::follow_ups::FollowUp, q: &Queued, out: &mut QueuedOut, t: &Tokens) {
     let size = theme::ControlSize::Small;
     let button = |label: &'static str| widgets::Button::new(widgets::ButtonKind::Secondary, label).size(size);
@@ -1254,9 +1302,14 @@ fn queued_row(ui: &mut Ui, item: &craft_anything_engine::workspace::follow_ups::
                 )
             })
             .inner;
-        // The whole request, as written: in the tooltip and in its name.
-        let whole = item.text.clone();
-        ui.ctx().accesskit_node_builder(words.id, |n| n.set_label(whole.clone()));
+        // The whole request, as written: in the tooltip and in its name, which says who added it
+        // when that wasn't the person.
+        let whole = if item.added_by.is_person() { item.text.clone() } else { trf("Suggested by an AI: {request}", &[("request", &item.text)]) };
+        // Screen readers name plain text by its value, so the whole request goes there too.
+        ui.ctx().accesskit_node_builder(words.id, |n| {
+            n.set_label(whole.clone());
+            n.set_value(whole);
+        });
         words.on_hover_text(&item.text);
         let edit = ui.add(edit);
         let name = trf("Edit: {request}", &[("request", first)]);
@@ -1281,6 +1334,16 @@ fn queued_row(ui: &mut Ui, item: &craft_anything_engine::workspace::follow_ups::
             out.remove = Some(item.id);
         }
     });
+    if !item.added_by.is_person() {
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, Meaning::Suggestion.icon(), theme::icon::SM, t.text_dim);
+            let who = tr("Suggested by the builder or another program. It runs only if you send it.");
+            ui.label(RichText::new(who).size(theme::SMALL).color(t.text_dim));
+            if q.held.is_some() && send_now(ui, item, q) {
+                out.send_now = Some(item.id);
+            }
+        });
+    }
 }
 
 /// The risk as an icon and its words, or that there is none to give.
@@ -1720,6 +1783,76 @@ mod page_tests {
                 }
             }
         }
+    }
+
+    /// A second click right after the first approval is answered lands where the next one's "Allow
+    /// once" now is and answers nothing; a moment later the same click does.
+    #[test]
+    fn a_click_meant_for_the_last_approval_doesnt_answer_the_next() {
+        let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).with_step_dt(0.02).build_eframe(|cc| {
+            CraftApp::setup_context(&cc.egui_ctx);
+            let mut a = crate::demo::app(crate::demo::engine(Mode::Beginner, true));
+            crate::demo::fill_project(&mut a);
+            answer_all(&mut a);
+            for (id, command) in [("first", "step one"), ("second", "step two")] {
+                a.state.feed.push(ask(request(id, &format!("Run a command: `{command}`"), command, 10)));
+            }
+            a
+        });
+        h.run_steps(80);
+        assert_eq!(waiting(h.state()), ["first", "second"]);
+        let click = |h: &mut Harness<'static, CraftApp>| {
+            let at = h.get_by_role_and_label(Role::Button, "Allow once").rect().center();
+            h.event(egui::Event::PointerMoved(at));
+            h.run_steps(1);
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.run_steps(1);
+            }
+        };
+        for item in h.state_mut().state.feed.iter_mut() {
+            if let FeedItem::Ask { request, answer, .. } = item
+                && request.id == "first"
+            {
+                *answer = Some("Allowed once".into());
+            }
+        }
+        // The next one unfolds in its place.
+        h.run_steps(3);
+        assert_eq!(waiting(h.state()), ["second"]);
+        assert!(h.get_by_role_and_label(Role::Button, "Allow once").accesskit_node().is_disabled(), "and says it isn't ready");
+        click(&mut h);
+        assert_eq!(sent(h.state()), 0, "the click was meant for the first");
+        h.run_steps(60);
+        click(&mut h);
+        assert_eq!(sent(h.state()), 1, "it answers once it has been there a moment");
+    }
+
+    /// With no room for the region, "Go to what needs you" goes to the request's whole card in the
+    /// feed and leaves nothing behind: the region doesn't take the keyboard when it shows later.
+    #[test]
+    fn go_to_what_needs_you_with_no_room_goes_to_the_card_and_is_not_kept_for_later() {
+        let mut h = page((420.0, 210.0), 1.0, Mode::Beginner, |_| {});
+        assert!(h.query_by_role_and_label(Role::Group, NAME).is_none(), "no room for the region");
+        h.state_mut().state.focus_needs_you = true;
+        h.run_steps(2);
+        let root = h.state().workspace.as_ref().unwrap().root.clone();
+        assert!(h.ctx.data(|d| d.get_temp::<Option<Focus>>(key(&root, "focus"))).is_none(), "nothing is kept for later");
+        let first = pending(&h.state().state.feed)[0].id.clone();
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(crate::project::item_anchor(&root, &first)), "the keyboard is on its card");
+    }
+
+    /// The same words said twice are two live nodes, one after the other, so they are heard twice.
+    #[test]
+    fn the_same_words_said_again_are_a_new_live_node() {
+        let mut h = page((1280.0, 820.0), 1.0, Mode::Beginner, |_| {});
+        let mut node = || {
+            crate::keys::say(h.state_mut(), "Starred.".into());
+            h.run_steps(2);
+            let n = h.get_by(|n| n.value().as_deref() == Some("Starred.") && n.live() == egui::accesskit::Live::Polite);
+            n.accesskit_node().id()
+        };
+        assert_ne!(node(), node());
     }
 
     /// Many approvals at once: the region stays within its share of the pane and scrolls, and the

@@ -75,6 +75,25 @@ fn rounds_saved_before_requests_were_kept_count_together_and_the_estimate_says_s
     assert!(History::default().estimate(MadeKind::App, None).limits.is_empty(), "no estimate, nothing to qualify");
 }
 
+/// A project built before its rounds were recorded (by an earlier Craft Anything, or copied from a
+/// built one) has a follow-up as its first recorded request: that isn't a first build, so no
+/// estimate rests on it. The checks already in the project give it away.
+#[test]
+fn a_project_built_before_its_rounds_were_recorded_gives_no_build() {
+    let checked = |at: u32, reused: bool, start: u64| RoundRecord {
+        check: Some(rounds::RoundCheck { round: at, reused, results: Vec::new() }),
+        ..of_request(MIN, start, 3, Some(0.1))
+    };
+    let of = |r: &[RoundRecord]| PastBuild::of(MadeKind::Website, None, r);
+    let failed_first = RoundRecord { ended: RoundEnd::Failed { why: "no".into() }, ..of_request(MIN, MIN, 3, None) };
+    assert!(of(&[checked(1, false, MIN), checked(2, false, MIN * 9)]).is_some(), "checks counted from the first round: a first build");
+    assert!(of(&[failed_first.clone(), checked(1, false, MIN * 9)]).is_some(), "a failed round before the first check is part of it");
+    assert!(of(&[checked(3, false, MIN)]).is_none(), "two checks came before the record");
+    assert!(of(&[failed_first, checked(3, false, MIN * 9)]).is_none());
+    assert!(of(&[checked(1, true, MIN)]).is_none(), "an earlier check's results were kept, so there was one");
+    assert!(of(&[RoundRecord { round: 7, ..checked(1, false, MIN) }]).is_none(), "its oldest rounds are gone");
+}
+
 /// A run's rounds name the request it works on: a new one when the person sent one or nothing was
 /// recorded yet, else the last round's, which the run carries on.
 #[test]

@@ -4,7 +4,7 @@
 
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::workspace::Workspace;
-use crate::workspace::follow_ups::{self, MAX_FOLLOW_UP_CHARS, MAX_FOLLOW_UPS};
+use crate::workspace::follow_ups::{self, AddedBy, MAX_FOLLOW_UP_CHARS, MAX_FOLLOW_UPS, MAX_SUGGESTED_FOLLOW_UPS};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -20,7 +20,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: LIST_TOOL,
             title: "List a project's waiting requests",
-            summary: "The requests lined up to run after the project's build, the next first: each one's `id`, its words (`text`, the person's own, as they will be sent) and when it was added (`added_ms`). The desktop app starts the first one as the next request when a build it watches finishes ready with no question or approval waiting, and takes it off the list once it has started; after a problem, a pause, or when the app was opened since, they wait for the person. `max` and `max_chars` are the limits.",
+            summary: "The requests lined up to run after the project's build, the next first: each one's `id`, its words (`text`, as they will be sent), when it was added (`added_ms`) and, for one an AI added, `added_by: agent` (absent for the person's own). The desktop app starts the first one of the person's as the next request when a build it watches finishes ready with no question or approval waiting, and takes it off the list once it has started; after a problem, a pause, or when the app was opened since, they wait for the person. One an AI added never starts by itself: it is a suggestion, which starts only when the person sends it. `max` (the person's), `max_suggested` (an AI's) and `max_chars` are the limits.",
             beginner: "Shows the requests waiting to run after this build.",
             toolset: Toolset::Projects,
             effects: Effects::READ_ONLY,
@@ -31,7 +31,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: ADD_TOOL,
             title: "Line up a request after the build",
-            summary: "Add a request to run after the project's build, after any already waiting: text only (no pictures yet), at most 20000 characters, and at most 10 waiting. It doesn't reach the build that is running (rebuild_note does that). Nothing starts now; to send one at once, remove it with project_follow_up_remove and pass its text to rebuild_start.",
+            summary: "Add a request to run after the project's build, after any already waiting: text only (no pictures yet), at most 20000 characters, and at most 10 waiting. It doesn't reach the build that is running (rebuild_note does that). Nothing starts now; to send one at once, pass its text to rebuild_start instead. From an MCP client or a coding agent it is only a suggestion: it never starts by itself, the app shows it as suggested by an AI, and it starts only if the person presses Send now; at most 3 of those wait.",
             beginner: "Lines up your next request to run when this build finishes.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -42,7 +42,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: REMOVE_TOOL,
             title: "Remove a waiting request",
-            summary: "Take a request off the project's waiting list by its `id` (from project_follow_ups_list) and return it, words and all. Only one caller gets it: removing one that already started or was removed says it isn't there.",
+            summary: "Take a request off the project's waiting list by its `id` (from project_follow_ups_list) and return it, words and all. Only one caller gets it: removing one that already started or was removed says it isn't there. An MCP client or a coding agent can remove only a request an AI added (`added_by: agent`), never the person's own.",
             beginner: "Takes a waiting request off the list.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM.union(Effects::MAY_DISCARD_DATA),
@@ -89,21 +89,30 @@ fn project_follow_ups_list(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let p: ListParams = parse_params(params)?;
     let ws = open(&p.project)?;
     let items = follow_ups::list(&ws.root)?;
-    Ok(ToolOutput::Value(json!({"project": ws.root, "count": items.len(), "max": MAX_FOLLOW_UPS, "max_chars": MAX_FOLLOW_UP_CHARS, "follow_ups": items})))
+    Ok(ToolOutput::Value(
+        json!({"project": ws.root, "count": items.len(), "max": MAX_FOLLOW_UPS, "max_suggested": MAX_SUGGESTED_FOLLOW_UPS, "max_chars": MAX_FOLLOW_UP_CHARS, "follow_ups": items}),
+    ))
 }
 
-fn project_follow_up_add(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+/// Who a call speaks for: an MCP client, or a CLI a coding agent Craft Anything started runs, is
+/// an AI; the app and a CLI the person runs are the person.
+fn by(ctx: &Ctx<'_>) -> AddedBy {
+    if matches!(ctx.caller, crate::Caller::Mcp | crate::Caller::Agent) { AddedBy::Agent } else { AddedBy::Person }
+}
+
+fn project_follow_up_add(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: AddParams = parse_params(params)?;
     let ws = open(&p.project)?;
-    let item = follow_ups::add(&ws.root, &p.text)?;
+    let item = follow_ups::add_by(&ws.root, &p.text, by(ctx))?;
     let count = follow_ups::list(&ws.root).map(|l| l.len()).ok();
-    Ok(ToolOutput::Value(json!({"project": ws.root, "follow_up": item, "count": count})))
+    let starts_by_itself = item.added_by.is_person();
+    Ok(ToolOutput::Value(json!({"project": ws.root, "follow_up": item, "count": count, "starts_by_itself": starts_by_itself})))
 }
 
-fn project_follow_up_remove(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn project_follow_up_remove(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: RemoveParams = parse_params(params)?;
     let ws = open(&p.project)?;
-    let item = follow_ups::remove(&ws.root, p.id)?;
+    let item = follow_ups::remove_by(&ws.root, p.id, by(ctx))?;
     let count = follow_ups::list(&ws.root).map(|l| l.len()).ok();
     Ok(ToolOutput::Value(json!({"project": ws.root, "removed": item, "count": count})))
 }
@@ -116,6 +125,33 @@ mod tests {
 
     fn call(e: &Engine, tool: &str, params: Value) -> Result<Value, ToolError> {
         e.call(tool, params, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone())
+    }
+
+    /// An AI's request is kept as a suggestion, and an AI can't take off what the person lined up;
+    /// the person can take off either.
+    #[test]
+    fn an_ai_only_suggests_and_removes_only_what_an_ai_added() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let ask = |caller, tool: &str, params: Value| e.call(tool, params, CallOptions::new(caller)).map(|o| o.to_json()["result"].clone());
+        for person in [Caller::Ui, Caller::Cli] {
+            let theirs = ask(person, ADD_TOOL, json!({"project": ws.root, "text": "Add a dark theme"})).unwrap();
+            assert_eq!(theirs["starts_by_itself"], true);
+            for ai in [Caller::Mcp, Caller::Agent] {
+                let refused = ask(ai, REMOVE_TOOL, json!({"project": ws.root, "id": theirs["follow_up"]["id"]})).unwrap_err();
+                assert_eq!(refused.code, ErrorCode::NoPermission, "{ai:?}");
+                let own = ask(ai, ADD_TOOL, json!({"project": ws.root, "text": "Rewrite it all"})).unwrap();
+                assert_eq!(own["starts_by_itself"], false, "{ai:?}");
+                let kept = follow_ups::list(&ws.root).unwrap();
+                assert!(kept[0].added_by.is_person() && !kept[1].added_by.is_person(), "{kept:?}");
+                ask(ai, REMOVE_TOOL, json!({"project": ws.root, "id": own["follow_up"]["id"]})).unwrap();
+            }
+            let suggested = ask(Caller::Mcp, ADD_TOOL, json!({"project": ws.root, "text": "Rewrite it all"})).unwrap();
+            for item in [theirs, suggested] {
+                ask(person, REMOVE_TOOL, json!({"project": ws.root, "id": item["follow_up"]["id"]})).unwrap();
+            }
+        }
     }
 
     /// The tools change the same list the app reads, and say what the functions say. They touch

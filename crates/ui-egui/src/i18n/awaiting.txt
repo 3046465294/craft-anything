@@ -451,7 +451,7 @@ Puts this request in the prompt box, to change and send.
 Hide these suggestions
 Estimate a build's time and cost
 Estimate a build
-No estimate yet: nothing like this has been built on this computer.
+No estimate yet: no build like this has been recorded on this computer.
 No estimate: the earlier builds on this computer couldn't be read.
 Took {time} last time
 Usually {time}
@@ -522,17 +522,25 @@ Held: the build stopped before it was ready.
 Held: the build was paused.
 Held: something needs you first.
 Held: it couldn't start.
+Close the open dialog first.
+There's no room here for what needs you. Make the window taller or zoom out to see it.
+It couldn't start: no builder is set up on this computer. Set one up in Settings.
 Pictures and videos can't be queued yet: send them with a note, or remove them to queue the words.
 A question is answered straight away, so it isn't queued. Switch to Change it to queue a request.
 Type the request to queue first.
 A question or a command isn't queued: send it instead.
 Nothing is building, so send it now instead.
-A build is running: this request runs when it finishes.
+A build is running: send it once that finishes.
 It wasn't queued.
 Queued ({n})
+Queued ({n}), suggested by an AI: {suggested}
+Suggested by an AI: {request}
+Send now: {request}
+Suggested by the builder or another program. It runs only if you send it.
 The queued requests couldn't be read: {why}
 Starts “{request}” now, as your next request.
 They run one at a time, the first when this build finishes.
+Yours run one at a time, the first when this build finishes.
 Edit: {request}
 Remove: {request}
 Empty the prompt box first, so nothing in it is lost.
