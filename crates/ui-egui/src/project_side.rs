@@ -491,7 +491,8 @@ fn stage(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         }
         // What it is doing now, in the run's own words for its step, and for how long.
         if running {
-            let words = app.state.feed.iter().rev().find_map(|i| if let FeedItem::Step { text, .. } = i { Some(text.clone()) } else { None });
+            let mut done = app.state.feed.iter().rev().filter(|i| !crate::project::is_fresh_conversation_note(i));
+            let words = done.find_map(|i| if let FeedItem::Step { text, .. } = i { Some(text.clone()) } else { None });
             let began = app.open_run().map(|r| r.started().elapsed());
             ui.add_space(theme::space::MD);
             ui.horizontal_top(|ui| {

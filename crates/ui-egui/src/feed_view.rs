@@ -37,6 +37,8 @@ enum Kind {
 
 fn kind(item: &FeedItem, advanced: bool) -> Kind {
     match item {
+        // What the person asked for the next turn (#2436), not work that was done: it shows as itself.
+        item if crate::project::is_fresh_conversation_note(item) => Kind::Other,
         FeedItem::Step { .. } => Kind::Work,
         FeedItem::Work { .. } if advanced => Kind::Work,
         FeedItem::Work { .. } | FeedItem::Plan(_) | FeedItem::PlanDismissed => Kind::Quiet,
@@ -117,8 +119,10 @@ pub fn summary(feed: &Feed, run: &Range<usize>, advanced: bool) -> Summary {
             _ => {}
         }
     }
-    // What came next began when the work was over; a plan updated in place may be older.
-    let end = feed.iter().enumerate().skip(run.end).find(|(_, item)| kind(item, advanced) != Kind::Quiet).map_or(run.end.saturating_sub(1), |(i, _)| i);
+    // What came next began when the work was over; a plan updated in place may be older. Asking for
+    // a new conversation comes any time after the work, so it says nothing of when that ended.
+    let next = feed.iter().enumerate().skip(run.end).find(|(_, item)| kind(item, advanced) != Kind::Quiet);
+    let end = next.filter(|(_, item)| !crate::project::is_fresh_conversation_note(item)).map_or(run.end.saturating_sub(1), |(i, _)| i);
     s.span = match (feed.at_ms(run.start), feed.at_ms(end)) {
         (Some(from), Some(to)) if to >= from => Some(Duration::from_millis(to - from)),
         _ => None,
@@ -487,6 +491,12 @@ mod tests {
         // Nor when what follows has none.
         let unknown = feed_at(vec![(words("a"), Some(1_000)), (step("x"), Some(2_000)), (step("y"), Some(5_000)), (words("b"), None)]);
         assert_eq!(summary(&unknown, &(1..3), true).span, None);
+        // Asking for a new conversation later on is no work: it isn't folded in, and the run's time
+        // ends with the run.
+        let note = step(craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE);
+        let asked = feed_at(vec![(step("x"), Some(1_000)), (step("y"), Some(5_000)), (note, Some(9_000_000))]);
+        assert_eq!(super::blocks(&asked, true, &[], false), vec![Block::Run(0..2), Block::Item(2)]);
+        assert_eq!(summary(&asked, &(0..2), true).span, Some(Duration::from_secs(4)));
         // A time shows in the words only when there is one.
         assert!(parts(&summary(&feed, &run, true)).iter().any(|p| p.icon == crate::icons::Meaning::Time.icon()));
         assert!(!parts(&summary(&unknown, &(1..3), true)).iter().any(|p| p.icon == crate::icons::Meaning::Time.icon()));

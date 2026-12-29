@@ -136,6 +136,8 @@ fn part(item: &FeedItem) -> Part {
                 line => Part::Row(Kind::Builder, line.to_string()),
             }
         }
+        // What the person asked for the next turn (#2436), not work: the work after it is a later build's.
+        item if crate::project::is_fresh_conversation_note(item) => Part::Break,
         FeedItem::Step { .. } | FeedItem::Work { .. } => Part::Work,
         FeedItem::Plan(_) | FeedItem::PlanDismissed => Part::Quiet,
         FeedItem::Paused => Part::Break,
