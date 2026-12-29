@@ -4,6 +4,8 @@
 //! failure is never kept: something outside the project (a program installed, a browser back)
 //! may make it work, and Try again must look again.
 
+use super::baseline::Baseline;
+use super::check::OwnTestsOutcome;
 use super::kinds::{TargetKind, plugin_ids};
 use super::*;
 use craft_anything_engine::workspace::progress::CheckedBuild;
@@ -15,6 +17,9 @@ pub(super) struct KeptChecks {
     kept: Option<(String, Vec<CheckResult>)>,
     /// The latest round's results were the kept ones: nothing ran again (R2.14's round record).
     pub(super) reused: bool,
+    /// What a person's own tests did before their request (R2.7), as this run holds it: `None`
+    /// until it is read, `Some(None)` when the project has no record.
+    pub(super) own_tests: Option<Option<Baseline>>,
 }
 
 impl KeptChecks {
@@ -25,7 +30,7 @@ impl KeptChecks {
             let round: Vec<CheckResult> = ws.manifest.checks.iter().filter(|r| r.round == c.round).cloned().collect();
             (last == c.round && all_worked(&round)).then(|| (c.key.clone(), round))
         });
-        KeptChecks { files: AppFingerprintCache::default(), kept, reused: false }
+        KeptChecks { files: AppFingerprintCache::default(), kept, reused: false, own_tests: None }
     }
 
     /// What to save for `round`: the kept key when the kept results are this round's.
@@ -60,6 +65,8 @@ impl Worker {
         let mut current = ws.clone();
         current.manifest.website_language = Workspace::open(&ws.root)?.manifest.website_language;
         let ws = &current;
+        // A round that excused a failing test stands only while the record it went by does.
+        let own_tests = ws.manifest.own_project().then(|| format!("own_tests={:?}", self.own_tests_baseline(&ws.root).map(|b| b.key())));
         let extra = {
             let session = self.engine.session();
             // The folder too: a copy of the project has none of the build outputs the round checked.
@@ -70,6 +77,7 @@ impl Worker {
                 format!("clean_room={}", session.clean_room()),
                 format!("website_language={:?}", ws.manifest.website_language),
             ];
+            extra.extend(own_tests);
             extra.extend(plugin_ids(&session, kind));
             extra
         };
@@ -83,6 +91,10 @@ impl Worker {
             kept.kept = Some((key.clone(), results.clone()));
             kept.reused = true;
             drop(kept);
+            // The check isn't run here, so what it said about the tests is passed on as if it were.
+            if let Some(tests) = results.iter().find(|c| c.check == kinds::own::OwnTestsCheck::ID) {
+                self.own_tests_checked(&ws.root, round, OwnTestsOutcome::of(tests))?;
+            }
             self.emit(RunEvent::Agent(AgentEvent::Status {
                 text: "Nothing the check looks at has changed since it last worked, so its results stand.".into(),
             }));
