@@ -498,7 +498,7 @@ fn the_next_requests_are_hidden_from_the_words_shown_whole_or_half_written() {
     assert_eq!(shown_reply(&finished), "I made the change.");
     // As it streams, after the list closed: the block's opening line a few letters at a time.
     let listed = reply_with(&["Made the header blue."]);
-    for tail in ["[", "[n", "[ne", "[nex", "[next", "[next]", "[next]\n- Add a fo", "[next]\n- Add a footer\n[/ne"] {
+    for tail in ["[", "[n", "[ne", "[nex", "[next", "[next]", "[next]\n-", "[next]\n1.", "[next]\n- Add a fo","[next]\n- Add a footer\n[/ne"] {
         let cut = format!("{listed}\n{tail}");
         assert_eq!(shown_streaming(&cut), "I made the change.", "{cut:?}");
     }

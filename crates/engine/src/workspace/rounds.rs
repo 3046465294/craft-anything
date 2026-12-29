@@ -923,6 +923,14 @@ fn listed(line: &str) -> bool {
     t.is_empty() || bullet(t).is_some()
 }
 
+/// Whether `line`, still arriving, is no more yet than the mark a list item starts with ("-",
+/// "1", "1.").
+fn item_begins(line: &str) -> bool {
+    let t = line.trim();
+    let number = t.strip_suffix(['.', ')']).unwrap_or(t);
+    matches!(t, "-" | "*" | "•") || ((1..=2).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The closing line of the section `line` opens, if it opens one.
 fn opens(line: &str) -> Option<&'static str> {
     SECTIONS.iter().find(|(open, _)| line.trim().eq_ignore_ascii_case(open)).map(|(_, close)| *close)
@@ -1106,7 +1114,7 @@ pub fn shown_streaming(reply: &str) -> std::borrow::Cow<'_, str> {
         keep -= 1;
     }
     if let Some(open) = (0..keep).rev().find(|&i| outside(i) && lines.get(i).is_some_and(|l| opens(l).is_some()))
-        && lines.get(open + 1..keep).unwrap_or_default().iter().all(|l| listed(l))
+        && lines.get(open + 1..keep).unwrap_or_default().iter().all(|l| listed(l) || (!l.ends_with('\n') && item_begins(l)))
     {
         keep = open;
     }
