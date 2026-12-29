@@ -3937,6 +3937,15 @@ mod tests {
         assert_eq!((runs.started().len(), sent(&app)), (0, 0), "no message for a request that didn't start");
         app.state.modal = None;
         app.backends = builders;
+        // A builder that is set up but doesn't start, each time the build ends.
+        app.runs = rebuild::RunSet::new(1).with_starter(rebuild::StandIns::new().failing("Alpha").starter());
+        for _ in 0..2 {
+            app.after_build(&ws.root, true, false);
+            settle(&mut app);
+            assert_eq!((sent(&app), follow_ups::list(&ws.root).unwrap().len()), (0, 1), "refused by the start itself, it only waits");
+            assert!(app.state.modal.is_none() && app.state.screen == Screen::Home);
+        }
+        app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
         app.after_build(&ws.root, true, false);
         settle(&mut app);
         assert_eq!((runs.started().len(), sent(&app)), (1, 1), "it starts, and is in the feed");
