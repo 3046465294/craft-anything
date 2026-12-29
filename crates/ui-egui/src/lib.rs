@@ -2937,6 +2937,10 @@ impl CraftApp {
         #[cfg(target_os = "macos")]
         menu::update(self, &ctx);
         let t = theme::Tokens::get(&ctx);
+        // Under every pane, in the colour of the lines between them: a pane keeps a point for its
+        // line, which at some scales is a pixel wider than the line, and the window's own
+        // background, black in a light theme too, showed through.
+        ui.painter().rect_filled(ui.max_rect(), 0.0, t.separator);
         // The title bar is on every screen: it is how the window moves, resizes and closes.
         titlebar::bar(self, ui);
         self.stuck_banner(ui, &ctx);
